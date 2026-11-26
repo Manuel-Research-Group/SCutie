@@ -12,14 +12,15 @@ from PySide6.QtWidgets import (QWidget, QComboBox, QCheckBox, QHBoxLayout, QLabe
                                QToolButton, QMessageBox, QWidgetAction)
 from PySide6.QtGui import (QKeySequence, QShortcut, QTextCursor, QImage, QPixmap, QIcon, QAction, QActionGroup,
                             QRegularExpressionValidator, QPainter, QPen, QColor, QFontDatabase)
-from PySide6.QtCore import Qt, QTimer, QRect, QPoint, QSize, QRegularExpression
+from PySide6.QtCore import Qt, QTimer, QRect, QPoint, QPointF, QSize, QRegularExpression
 
 from cutie.utils.palette import davis_palette_np
 from gui.gui_utils import *
+from gui.canvas_geometry import brush_screen_radius, click_markers, fit_ratio
 from gui.object_list import build_entries
 from gui.object_panel import ObjectPanel, swatch_icon
 from gui.settings_dialog import SettingsDialog
-from gui.theme import load_theme, save_theme, stylesheet
+from gui.theme import TOKENS, load_theme, save_theme, stylesheet
 
 class OverlayCanvas(QLabel):
     def __init__(self, controller):
@@ -111,8 +112,84 @@ class OverlayCanvas(QLabel):
                     # Opcional: Desenhar o nome da classe
                     painter.drawText(int(sx1), int(sy1) - 5, f"{box['class_name']} ({box['confidence']:.2f})")
             
-        # Finaliza os desenhos no canvas
+        self._paint_annotations(painter)
         painter.end()
+
+    MARKER_DIAMETER = 20
+    MARKER_ARM = MARKER_DIAMETER * 6.8 / 24  # glyph length, as in the mockup's 24-unit SVG
+
+    def _paint_annotations(self, painter):
+        ctrl = self.controller
+        gui = ctrl.gui
+        if not hasattr(gui, 'image_size'):
+            return
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if ctrl.app_mode == 'annotation':
+            pos, neg = click_markers(ctrl.object_clicks, ctrl.curr_object, ctrl.curr_ti,
+                                     gui.reset_click_frames)
+            for points, color, positive in ((pos, TOKENS['dark']['pos'], True),
+                                             (neg, TOKENS['dark']['neg'], False)):
+                for x, y in points:
+                    self._draw_marker(painter, QPointF(*gui.image_pos_to_pixel_pos(x, y)),
+                                      QColor(color), positive)
+
+        cursor = gui.cursor_pos
+        if cursor is None:
+            return
+        if ctrl.app_mode == 'annotation' and ctrl.selection_tool in ('brush', 'eraser'):
+            ratio = fit_ratio(gui.image_size.width(), gui.image_size.height(),
+                              gui.main_canvas_size.width(), gui.main_canvas_size.height())
+            self._draw_brush(painter, cursor, brush_screen_radius(ctrl.brush_size, ratio),
+                             ctrl.selection_tool == 'eraser', davis_palette_np[ctrl.curr_object])
+        elif ctrl.app_mode == 'connection' and gui.hover_obj is not None:
+            self._draw_hover_label(painter, cursor, gui.hover_obj)
+
+    def _draw_marker(self, painter, center, color, positive):
+        r = self.MARKER_DIAMETER / 2
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 70))  # soft shadow
+        painter.drawEllipse(center + QPointF(0, 1.5), r + 0.5, r + 0.5)
+        painter.setPen(QPen(QColor(255, 255, 255), 2))
+        painter.setBrush(color)
+        painter.drawEllipse(center, r, r)
+        half = self.MARKER_ARM / 2
+        glyph = QPen(QColor(255, 255, 255), 2)
+        glyph.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(glyph)
+        painter.drawLine(center + QPointF(-half, 0), center + QPointF(half, 0))
+        if positive:
+            painter.drawLine(center + QPointF(0, -half), center + QPointF(0, half))
+
+    def _draw_brush(self, painter, center, radius, eraser, rgb):
+        if not eraser:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(int(rgb[0]), int(rgb[1]), int(rgb[2]), 64))
+            painter.drawEllipse(center, radius, radius)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(0, 0, 0), 3))
+        painter.drawEllipse(center, radius, radius)
+        top = QPen(QColor(255, 255, 255), 1.5)
+        if eraser:
+            top.setStyle(Qt.PenStyle.DashLine)
+        painter.setPen(top)
+        painter.drawEllipse(center, radius, radius)
+
+    def _draw_hover_label(self, painter, cursor, obj_id):
+        ctrl = self.controller
+        text = f"{obj_id} {ctrl.object_labels.get(obj_id, '')}".strip()
+        if obj_id != ctrl.curr_object:
+            text += " · click to connect"
+        rect = painter.fontMetrics().boundingRect(text).adjusted(-7, -4, 7, 4)
+        rect.moveTopLeft((cursor + QPointF(14, 16)).toPoint())
+        rect.moveRight(min(rect.right(), self.width() - 2))
+        rect.moveBottom(min(rect.bottom(), self.height() - 2))
+        rect.moveLeft(max(rect.left(), 2))
+        rect.moveTop(max(rect.top(), 2))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(20, 22, 28, 235))
+        painter.drawRoundedRect(rect, 4, 4)
+        painter.setPen(QColor(255, 255, 255))
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
 
     def mouseMoveEvent(self, event):
         # Detectar hover para destacar a caixa
@@ -153,6 +230,10 @@ class GUI(QWidget):
         self.setWindowIcon(QIcon('docs/icon.png'))
 
         self._list_refresh_pending = False
+        self.hover_obj = None      # object under the mouse in Connections mode (read by update_canvas)
+        self.cursor_pos = None     # QPointF in canvas coordinates, None when outside
+        # (obj, frame) -> (n_pos, n_neg) clicks that existed when that mask was cleared
+        self.reset_click_frames: dict[tuple[int, int], tuple[int, int]] = {}
         self._build_actions(controller)
         self._build_widgets(controller, cfg)
         self._build_menus(controller, cfg)
@@ -300,9 +381,9 @@ class GUI(QWidget):
         self.progressbar.setVisible(False)
 
         self.reset_frame_button = QPushButton('Clear frame')
-        self.reset_frame_button.clicked.connect(controller.on_reset_mask)
+        self.reset_frame_button.clicked.connect(self._on_clear_frame)
         self.reset_object_button = QPushButton('Clear object')
-        self.reset_object_button.clicked.connect(controller.on_reset_object)
+        self.reset_object_button.clicked.connect(self._on_clear_object)
 
         self.remove_object_button = QPushButton('Remove object (all frames)')
         self.remove_object_button.clicked.connect(self._confirm_remove_object)
@@ -398,6 +479,7 @@ class GUI(QWidget):
         self.main_canvas.mouseMoveEvent = self.on_mouse_motion
         self.main_canvas.setMouseTracking(True)  # Required for all-time tracking
         self.main_canvas.mouseReleaseEvent = self.on_mouse_release
+        self.main_canvas.leaveEvent = self._on_canvas_leave
 
         self.rubber_band = QRubberBand(QRubberBand.Rectangle, self.main_canvas)
         self.origin_mouse_pos = QPoint()
@@ -875,6 +957,34 @@ class GUI(QWidget):
         if answer == QMessageBox.StandardButton.Yes:
             self.controller.on_remove_object_all_frames()
 
+    def _mark_clicks_reset(self, objects, frame):
+        clicks = self.controller.object_clicks
+        for obj in objects:
+            entry = clicks.get(obj, {}).get(frame)
+            if entry is not None:
+                self.reset_click_frames[(obj, frame)] = (len(entry.get('pos', [])),
+                                                         len(entry.get('neg', [])))
+
+    def _on_clear_frame(self):
+        # on_reset_mask wipes every object in the current frame
+        self._mark_clicks_reset(list(self.controller.object_clicks), self.controller.curr_ti)
+        self.controller.on_reset_mask()
+
+    def _on_clear_object(self):
+        # on_reset_object wipes the active object in the current frame only
+        self._mark_clicks_reset([self.controller.curr_object], self.controller.curr_ti)
+        self.controller.on_reset_object()
+
+    def _set_hover(self, obj_id):
+        if obj_id != self.hover_obj:
+            self.hover_obj = obj_id
+            self.controller.update_canvas()  # Spotlight redraws the hover outline
+
+    def _on_canvas_leave(self, event):
+        self.cursor_pos = None
+        self._set_hover(None)
+        self.main_canvas.update()
+
     def _connect_from_list(self, peer_id: int):
         self.controller.on_add_connection(peer_id)
         self.controller.show_current_frame()
@@ -946,6 +1056,8 @@ class GUI(QWidget):
         self.propagate_row.setVisible(not is_connection)
         self.object_panel.set_mode(mode)
         self._sync_tool_ui()
+        if not is_connection:
+            self.hover_obj = None
         # Redraw so the Spotlight appears/disappears right away (set_app_mode doesn't repaint).
         if getattr(self.controller, 'vis_image', None) is not None:
             self.controller.update_canvas()
@@ -1004,9 +1116,7 @@ class GUI(QWidget):
         oh, ow = self.image_size.height(), self.image_size.width()
         nh, nw = self.main_canvas_size.height(), self.main_canvas_size.width()
 
-        h_ratio = nh / oh
-        w_ratio = nw / ow
-        dominate_ratio = min(h_ratio, w_ratio)
+        dominate_ratio = fit_ratio(ow, oh, nw, nh)
 
         # Padding
         fh, fw = nh / dominate_ratio, nw / dominate_ratio
@@ -1094,9 +1204,7 @@ class GUI(QWidget):
         oh, ow = self.image_size.height(), self.image_size.width()
         nh, nw = self.main_canvas_size.height(), self.main_canvas_size.width()
 
-        h_ratio = nh / oh
-        w_ratio = nw / ow
-        dominate_ratio = min(h_ratio, w_ratio)
+        dominate_ratio = fit_ratio(ow, oh, nw, nh)
 
         # Solve scale
         x /= dominate_ratio
@@ -1279,6 +1387,18 @@ class GUI(QWidget):
         self.click_fn(action, ex, ey)
 
     def on_mouse_motion(self, event):
+        pos = self.cursor_pos = event.position()
+        mode = self.controller.app_mode
+        if mode == 'connection' and self.controller.curr_mask is not None:
+            if self.is_pos_out_of_bound(pos.x(), pos.y()):
+                self._set_hover(None)
+            else:
+                hx, hy = self.get_scaled_pos(pos.x(), pos.y())
+                self._set_hover(int(self.controller.curr_mask[int(hy), int(hx)]) or None)
+            self.main_canvas.update()
+        elif mode == 'annotation' and self.controller.selection_tool in ('brush', 'eraser'):
+            self.main_canvas.update()
+
         if not self.rubber_band.isHidden():
             self.rubber_band.setGeometry(QRect(self.origin_mouse_pos, event.position().toPoint()).normalized())
             return

@@ -23,3 +23,9 @@ def test_click_markers_missing_frame_or_object():
 
 def test_click_markers_ignores_reset_frames():
     assert click_markers(CLICKS, 1, 81, {(1, 81)}) == ([], [])
+
+
+def test_click_markers_shows_only_clicks_made_after_reset_offset():
+    clicks = {1: {81: {"pos": [[10, 20], [30, 40]], "neg": [[5, 5]]}}}
+    # reset happened at 1 pos + 1 neg click; one new positive click came after it
+    assert click_markers(clicks, 1, 81, {(1, 81): (1, 1)}) == ([(30, 40)], [])
