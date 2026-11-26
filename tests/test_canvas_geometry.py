@@ -25,6 +25,11 @@ def test_click_markers_ignores_reset_frames():
     assert click_markers(CLICKS, 1, 81, {(1, 81)}) == ([], [])
 
 
+def test_click_markers_hidden_when_object_has_no_mask_in_frame():
+    # clicks persist in clicks.json, so after a restart only the wiped mask tells us to hide them
+    assert click_markers(CLICKS, 1, 81, has_mask=False) == ([], [])
+
+
 def test_click_markers_shows_only_clicks_made_after_reset_offset():
     clicks = {1: {81: {"pos": [[10, 20], [30, 40]], "neg": [[5, 5]]}}}
     # reset happened at 1 pos + 1 neg click; one new positive click came after it

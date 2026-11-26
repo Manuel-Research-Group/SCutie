@@ -44,3 +44,7 @@ def apply_to_all_children_widget(layout, func):
     # deliberately non-recursive
     for i in range(layout.count()):
         func(layout.itemAt(i).widget())
+
+def progressbar_visible(progress: float, propagating: bool) -> bool:
+    """The bar shows during propagation and while any other task reports partial progress."""
+    return propagating or 0 < progress < 1

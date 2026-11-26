@@ -125,8 +125,11 @@ class OverlayCanvas(QLabel):
             return
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         if ctrl.app_mode == 'annotation':
+            has_clicks = ctrl.object_clicks.get(ctrl.curr_object, {}).get(ctrl.curr_ti)
+            has_mask = (bool(has_clicks) and ctrl.curr_mask is not None
+                        and bool((ctrl.curr_mask == ctrl.curr_object).any()))
             pos, neg = click_markers(ctrl.object_clicks, ctrl.curr_object, ctrl.curr_ti,
-                                     gui.reset_click_frames)
+                                     gui.reset_click_frames, has_mask)
             for points, color, positive in ((pos, TOKENS['dark']['pos'], True),
                                              (neg, TOKENS['dark']['neg'], False)):
                 for x, y in points:
@@ -230,6 +233,7 @@ class GUI(QWidget):
         self.setWindowIcon(QIcon('docs/icon.png'))
 
         self._list_refresh_pending = False
+        self._propagating = False
         self.hover_obj = None      # object under the mouse in Connections mode (read by update_canvas)
         self.cursor_pos = None     # QPointF in canvas coordinates, None when outside
         # (obj, frame) -> (n_pos, n_neg) clicks that existed when that mask was cleared
@@ -372,7 +376,7 @@ class GUI(QWidget):
         self.backward_run_button.setToolTip("Propagate backward (B)")
         self.backward_run_button.clicked.connect(controller.on_backward_propagation)
 
-        # universal progressbar (visible only while propagating)
+        # universal progressbar (shown during propagation and other long tasks)
         self.progressbar = QProgressBar()
         self.progressbar.setMinimum(0)
         self.progressbar.setMaximum(100)
@@ -1237,14 +1241,14 @@ class GUI(QWidget):
         self.lcd.setReadOnly(True)
         self.forward_run_button.setText(self.PAUSE_TEXT)
         self.propagate_forward_selected_button.setEnabled(False)
-        self.progressbar.setVisible(True)
+        self._set_propagating(True)
 
     def backward_propagation_start(self):
         self.forward_run_button.setEnabled(False)
         self.lcd.setReadOnly(True)
         self.backward_run_button.setText(self.PAUSE_TEXT)
         self.propagate_forward_selected_button.setEnabled(False)
-        self.progressbar.setVisible(True)
+        self._set_propagating(True)
 
     def pause_propagation(self):
         self.forward_run_button.setEnabled(True)
@@ -1254,9 +1258,13 @@ class GUI(QWidget):
         self.lcd.setReadOnly(False)
         self.forward_run_button.setText(self.FORWARD_TEXT)
         self.backward_run_button.setText(self.BACKWARD_TEXT)
-        self.progressbar.setVisible(False)
+        self._set_propagating(False)
         self.tl_slider.setEnabled(True)
         self.propagate_forward_selected_button.setEnabled(True)
+
+    def _set_propagating(self, propagating: bool):
+        self._propagating = propagating
+        self.progressbar.setVisible(propagating)
 
     def update_propagate_selected_state(self, enabled: bool):
         self.propagate_forward_selected_button.setEnabled(enabled)
@@ -1478,6 +1486,7 @@ class GUI(QWidget):
 
     def progressbar_update(self, progress: float):
         self.progressbar.setValue(int(progress * 100))
+        self.progressbar.setVisible(progressbar_visible(progress, self._propagating))
         self.process_events()
 
     def open_scale_dialog(self, current_value: float = None) -> float:
