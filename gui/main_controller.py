@@ -1218,17 +1218,11 @@ class MainController():
     def update_canvas(self):
         display = self.vis_image
         if self.app_mode == 'connection' and self.curr_mask is not None:
-            connected_ids = [
-                c for c in self.object_connections.get(self.curr_object, [])
-                if isinstance(c, int)
-            ]
-            if connected_ids:
-                display = display.copy()
-                for peer_id in connected_ids:
-                    pixels = (self.curr_mask == peer_id)
-                    display[pixels] = np.clip(
-                        display[pixels].astype(int) + [60, 60, 0], 0, 255
-                    ).astype(np.uint8)
+            from cutie.utils.palette import davis_palette_np
+            from gui.spotlight import spotlight
+            display = spotlight(self.curr_image_np, self.curr_mask, self.curr_object,
+                                self.object_connections.get(self.curr_object, []),
+                                davis_palette_np, getattr(self.gui, 'hover_obj', None))
         self.gui.set_canvas(display)
 
     def update_current_image_fast(self, invalid_soft_mask: bool = False):
