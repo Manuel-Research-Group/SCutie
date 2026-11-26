@@ -46,6 +46,8 @@ QLineEdit, QSpinBox, QComboBox, QPlainTextEdit, QTextEdit {{
     background: {bg}; color: {fg}; border: 1px solid {line}; border-radius: 6px; padding: 3px 6px;
 }}
 QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus, QTextEdit:focus {{ border: 1px solid {accent}; }}
+QSpinBox::up-button, QSpinBox::down-button {{ width: 0; border: none; }}
+QComboBox::drop-down {{ border: none; width: 18px; }}
 QComboBox QAbstractItemView {{ background: {menu}; selection-background-color: {accent_soft}; }}
 
 QSlider::groove:horizontal {{ height: 5px; background: {line}; border-radius: 2px; }}
@@ -68,6 +70,11 @@ QMenu {{ background: {menu}; border: 1px solid {line}; padding: 4px; }}
 QMenu::item {{ padding: 5px 24px 5px 12px; border-radius: 4px; }}
 QMenu::item:selected {{ background: {accent_soft}; color: {strong}; }}
 QMenu::item:disabled {{ color: {muted}; }}
+QLabel#dangerItem {{ color: {danger}; background: transparent; padding: 5px 24px 5px 12px; border-radius: 4px; }}
+QLabel#dangerItem:hover {{ background: {accent_soft}; }}
+QLineEdit#frameField {{ font-weight: bold; }}
+QLineEdit#frameField:focus {{ border: 2px solid {accent}; background: {accent_soft}; }}
+QWidget#toolbar {{ background: {panel}; border: 1px solid {line}; border-radius: 8px; }}
 QMenu::separator {{ height: 1px; background: {line}; margin: 4px 6px; }}
 
 QProgressBar {{ background: {chip}; border: none; border-radius: 3px; max-height: 6px; text-align: center; }}

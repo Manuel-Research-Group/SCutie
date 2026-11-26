@@ -8,13 +8,18 @@ from PySide6.QtWidgets import (QWidget, QComboBox, QCheckBox, QHBoxLayout, QLabe
                                QTextEdit, QSpinBox, QPlainTextEdit, QVBoxLayout, QSizePolicy,
                                QButtonGroup, QSlider, QRadioButton, QApplication, QFileDialog,
                                QLineEdit, QMenuBar, QMenu, QToolTip, QRubberBand, QGridLayout,
-                               QStackedWidget, QDialog, QDialogButtonBox, QFormLayout)
+                               QStackedWidget, QDialog, QDialogButtonBox, QFormLayout,
+                               QToolButton, QMessageBox, QWidgetAction)
 from PySide6.QtGui import (QKeySequence, QShortcut, QTextCursor, QImage, QPixmap, QIcon, QAction, QActionGroup,
-                            QRegularExpressionValidator, QPainter, QPen, QColor)
+                            QRegularExpressionValidator, QPainter, QPen, QColor, QFontDatabase)
 from PySide6.QtCore import Qt, QTimer, QRect, QPoint, QSize, QRegularExpression
 
 from cutie.utils.palette import davis_palette_np
 from gui.gui_utils import *
+from gui.object_list import build_entries
+from gui.object_panel import ObjectPanel, swatch_icon
+from gui.settings_dialog import SettingsDialog
+from gui.theme import load_theme, save_theme, stylesheet
 
 class OverlayCanvas(QLabel):
     def __init__(self, controller):
@@ -120,6 +125,14 @@ class OverlayCanvas(QLabel):
         super().mouseMoveEvent(event)
 
 class GUI(QWidget):
+    FORWARD_TEXT = 'Forward ▶'
+    BACKWARD_TEXT = '◀ Backward'
+    PAUSE_TEXT = '❚❚ Pause'
+    MODE_HINTS = {
+        'annotation': 'Left click = add · Right click = remove',
+        'view': 'Hover = inspect object',
+        'connection': 'Click = connect · Ctrl+click = select',
+    }
 
     def __init__(self, controller, cfg: DictConfig) -> None:
         super().__init__()
@@ -139,565 +152,12 @@ class GUI(QWidget):
         self.setGeometry(100, 100, self.w + 200, self.h + 200)
         self.setWindowIcon(QIcon('docs/icon.png'))
 
-        self.menu_bar = QMenuBar(self)
-
-        self.menu_workspace = self.menu_bar.addMenu("Workspace")
-
-        self.act_configure_scale = QAction("Configure Scale...", self)
-        self.act_configure_scale.triggered.connect(controller.on_configure_scale)
-        self.menu_workspace.addAction(self.act_configure_scale)
-
-        # Menu de Modos
-        self.mode_menu = self.menu_bar.addMenu("Mode")
-        self.mode_action_group = QActionGroup(self)
-        self.mode_action_group.setExclusive(True)
-
-        # Ação: Anotação
-        self.act_annotation = QAction("Annotation", self)
-        self.act_annotation.setCheckable(True)
-        self.act_annotation.setChecked(True) # Padrão
-        self.act_annotation.setShortcut("Ctrl+1")
-        self.act_annotation.triggered.connect(lambda: controller.set_app_mode('annotation'))
-        self.mode_action_group.addAction(self.act_annotation)
-        self.mode_menu.addAction(self.act_annotation)
-
-        # Ação: Visualização
-        self.act_view = QAction("Visualization", self)
-        self.act_view.setCheckable(True)
-        self.act_view.setShortcut("Ctrl+2")
-        self.act_view.triggered.connect(lambda: controller.set_app_mode('view'))
-        self.mode_action_group.addAction(self.act_view)
-        self.mode_menu.addAction(self.act_view)
-
-        # Ação: Conexão
-        self.act_connection = QAction("Connection", self)
-        self.act_connection.setCheckable(True)
-        self.act_connection.setShortcut("Ctrl+3")
-        self.act_connection.triggered.connect(lambda: controller.set_app_mode('connection'))
-        self.mode_action_group.addAction(self.act_connection)
-        self.mode_menu.addAction(self.act_connection)
-
-        self.selection_menu = self.menu_bar.addMenu("Selection")
-        self.selection_action_group = QActionGroup(self)
-        self.selection_action_group.setExclusive(True)
-
-        # Ferramenta: Clique (Padrão)
-        self.act_sel_click = QAction("Point Click", self)
-        self.act_sel_click.setCheckable(True)
-        self.act_sel_click.setChecked(True)
-        self.act_sel_click.setShortcut("Q") # Atalho sugerido
-        self.act_sel_click.triggered.connect(lambda: controller.set_selection_tool('click'))
-        self.selection_action_group.addAction(self.act_sel_click)
-        self.selection_menu.addAction(self.act_sel_click)
-
-        # Ferramenta: Bounding Box
-        self.act_sel_bbox = QAction("Bounding Box (Rectangle)", self)
-        self.act_sel_bbox.setCheckable(True)
-        self.act_sel_bbox.setShortcut("W") # Atalho sugerido
-        self.act_sel_bbox.triggered.connect(lambda: controller.set_selection_tool('bbox'))
-        self.selection_action_group.addAction(self.act_sel_bbox)
-        self.selection_menu.addAction(self.act_sel_bbox)
-
-        # Ferramenta: Pincel
-        self.act_sel_brush = QAction("Brush (+)", self)
-        self.act_sel_brush.setCheckable(True)
-        self.act_sel_brush.setShortcut("E") # Atalho
-        self.act_sel_brush.triggered.connect(lambda: controller.set_selection_tool('brush'))
-        self.selection_action_group.addAction(self.act_sel_brush)
-        self.selection_menu.addAction(self.act_sel_brush)
-
-        # Ferramenta: Borracha
-        self.act_sel_eraser = QAction("Eraser (-)", self)
-        self.act_sel_eraser.setCheckable(True)
-        self.act_sel_eraser.setShortcut("R") # Atalho
-        self.act_sel_eraser.triggered.connect(lambda: controller.set_selection_tool('eraser'))
-        self.selection_action_group.addAction(self.act_sel_eraser)
-        self.selection_menu.addAction(self.act_sel_eraser)
-
-        # Controle de tamanho do Pincel/Borracha
-        self.brush_size_dial, self.brush_size_layout = create_parameter_box(
-            1, 200, 'Tam. Pincel/Borracha:', step=1, callback=self.on_brush_size_change)
-        self.brush_size_dial.blockSignals(True)
-        self.brush_size_dial.setValue(10)
-        self.brush_size_dial.blockSignals(False)
-
-        QShortcut(QKeySequence(Qt.Key.Key_BracketLeft), self).activated.connect(
-            lambda: self._change_brush_size(-5))
-        QShortcut(QKeySequence(Qt.Key.Key_BracketRight), self).activated.connect(
-            lambda: self._change_brush_size(+5))
-        QShortcut(QKeySequence("Ctrl+Shift+X"), self).activated.connect(
-            controller.on_clear_polyline
-        )
-        QShortcut(QKeySequence(Qt.Key.Key_P), self).activated.connect(
-            controller.on_apply_polyline_to_current_frame
-        )
-        QShortcut(QKeySequence(Qt.Key.Key_O), self).activated.connect(
-            controller.on_apply_exclusion_polygon
-        )
-
-        # Menu YOLOp
-        self.menu_yolo = self.menu_bar.addMenu("YOLO")
-        
-        self.act_load_yolo = QAction("Load YOLO JSON...", self)
-        self.act_load_yolo.triggered.connect(controller.on_load_yolo_json)
-        self.menu_yolo.addAction(self.act_load_yolo)
-        
-        self.act_toggle_yolo = QAction("Show Suggestions", self)
-        self.act_toggle_yolo.setCheckable(True)
-        self.act_toggle_yolo.setChecked(True)
-        self.act_toggle_yolo.toggled.connect(controller.on_toggle_yolo)
-        self.menu_yolo.addAction(self.act_toggle_yolo)
-
-        self.menu_yolo.menuAction().setVisible(False)
-
-        # set up some buttons
-        self.play_button = QPushButton('Play video')
-        self.play_button.clicked.connect(self.on_play_video)
-
-        self.undo_button = QPushButton("Undo (Ctrl+Z)")
-        self.undo_button.clicked.connect(controller.on_undo_delete)
-        
-        self.commit_button = QPushButton('Commit to permanent memory')
-        self.commit_button.clicked.connect(controller.on_commit)
-
-        # TODO: Decide whether Auto-Init Frame (YOLO) is dead code or future work
-        self.init_frame_button = QPushButton('Auto-Init Frame (YOLO)')
-        self.init_frame_button.clicked.connect(controller.on_init_frame_from_yolo)
-        self.init_frame_button.setToolTip("Automatically generates masks for all YOLO detections in this frame")
-        self.init_frame_button.setVisible(False)
-
-        self.propagate_forward_selected_button = QPushButton('Propagate Forward Selected')
-        self.propagate_forward_selected_button.clicked.connect(controller.on_propagate_forward_selected)
-        self.propagate_forward_selected_button.setToolTip("Propagate forward only the selected object's mask")
-
-        self.export_video_button = QPushButton('Export as video')
-        self.export_video_button.clicked.connect(controller.on_export_visualization)
-        self.export_binary_button = QPushButton('Export binary masks')
-        self.export_binary_button.clicked.connect(controller.on_export_binary)
-
-        self.forward_run_button = QPushButton('Propagate forward')
-        self.forward_run_button.clicked.connect(controller.on_forward_propagation)
-        #self.forward_run_button.setMinimumWidth(150)
-
-        self.backward_run_button = QPushButton('Propagate backward')
-        self.backward_run_button.clicked.connect(controller.on_backward_propagation)
-        #self.backward_run_button.setMinimumWidth(150)
-
-        self.menu_model = self.menu_bar.addMenu("Model AI")
-        self.model_action_group = QActionGroup(self)
-        self.model_action_group.setExclusive(True)
-
-        # universal progressbar
-        self.progressbar = QProgressBar()
-        self.progressbar.setMinimum(0)
-        self.progressbar.setMaximum(100)
-        self.progressbar.setValue(0)
-        self.progressbar.setMinimumWidth(300)
-
-        # Opção RITM
-        self.act_ritm = QAction("RITM (local)", self)
-        self.act_ritm.setCheckable(True)
-        self.act_ritm.setChecked(True)
-        self.act_ritm.triggered.connect(lambda: controller.set_segmentation_model('RITM'))
-        self.model_action_group.addAction(self.act_ritm)
-        self.menu_model.addAction(self.act_ritm)
-
-        # Opção SAM 2
-        self.act_sam2 = QAction("SAM2 (API)", self)
-        self.act_sam2.setCheckable(True)
-        self.act_sam2.triggered.connect(lambda: controller.set_segmentation_model('SAM2'))
-        self.model_action_group.addAction(self.act_sam2)
-        self.menu_model.addAction(self.act_sam2)
-
-        self.reset_frame_button = QPushButton('Reset frame')
-        self.reset_frame_button.clicked.connect(controller.on_reset_mask)
-        self.reset_object_button = QPushButton('Reset object')
-        self.reset_object_button.clicked.connect(controller.on_reset_object)
-
-        self.remove_object_button = QPushButton('Remove object (all frames)')
-        self.remove_object_button.clicked.connect(controller.on_remove_object_all_frames)
-
-        # set up the LCD
-        self.lcd = QLineEdit()
-        self.lcd.setMaximumHeight(28)
-        self.lcd.setMaximumWidth(150)
-        self.lcd.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.lcd.setText('{: 5d} / {: 5d}'.format(0, controller.T - 1))
-        # Conecta o "Enter" para a nova função no controller
-        self.lcd.returnPressed.connect(controller.on_jump_to_frame)
-
-        # current object id
-        self.object_dial = QSpinBox()
-        self.object_dial.setReadOnly(False)
-        self.object_dial.setMinimumSize(50, 30)
-        self.object_dial.setMinimum(1)
-        self.object_dial.setMaximum(controller.num_objects)
-        self.object_dial.editingFinished.connect(controller.on_object_dial_change)
-
-        self.add_object_button = QPushButton("New Object (+)")
-        self.add_object_button.clicked.connect(controller.on_add_object)
-
-        self.object_color = QLabel()
-        self.object_color.setMinimumSize(100, 30)
-        self.object_color.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        self.frame_name = QLabel()
-        self.object_label_edit = QLineEdit()
-        self.object_label_edit.setPlaceholderText("Label for object...")
-        self.object_label_edit.editingFinished.connect(controller.on_label_changed)
-        self.frame_name.setMinimumSize(100, 30)
-        self.frame_name.setAlignment(Qt.AlignmentFlag.AlignLeft)
-
-        self.object_model_edit = QLineEdit()
-        self.object_model_edit.setPlaceholderText("Model (VPI)...")
-        self.object_model_edit.setMinimumWidth(120)
-        self.object_model_edit.editingFinished.connect(controller.on_model_changed)
-
-        self.object_size_edit = QLineEdit()
-        self.object_size_edit.setPlaceholderText("Size (DN)...")
-        self.object_size_edit.setMaximumWidth(100) 
-        self.object_size_edit.editingFinished.connect(controller.on_size_changed)
-
-        self.reference_checkbox = QCheckBox("Ref")
-        self.reference_checkbox.stateChanged.connect(controller.on_reference_changed)
-
-        self.inverted_checkbox = QCheckBox("Inverted")
-        self.inverted_checkbox.stateChanged.connect(controller.on_inverted_changed)
-
-        # timeline slider
-        self.tl_slider = QSlider(Qt.Orientation.Horizontal)
-        self.tl_slider.valueChanged.connect(controller.on_slider_update)
-        self.tl_slider.setMinimum(0)
-        self.tl_slider.setMaximum(controller.T - 1)
-        self.tl_slider.setValue(0)
-        self.tl_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self.tl_slider.setTickInterval(1)
-
-        # combobox
-        self.combo = QComboBox(self)
-        self.combo.addItem("mask")
-        self.combo.addItem("davis")
-        self.combo.addItem("fade")
-        self.combo.addItem("light")
-        self.combo.addItem("popup")
-        self.combo.addItem("layer")
-        self.combo.addItem("rgba")
-        self.combo.setCurrentText('davis')
-        self.combo.currentTextChanged.connect(controller.set_vis_mode)
-
-        self.save_visualization_combo = QComboBox(self)
-        self.save_visualization_combo.addItem("None")
-        self.save_visualization_combo.addItem("Always")
-        self.save_visualization_combo.addItem("Propagation only (higher quality)")
-        self.combo.setCurrentText('None')
-        self.save_visualization_combo.currentTextChanged.connect(
-            controller.on_set_save_visualization_mode)
-
-        self.save_soft_mask_checkbox = QCheckBox(self)
-        self.save_soft_mask_checkbox.toggled.connect(controller.on_save_soft_mask_toggle)
-        self.save_soft_mask_checkbox.setChecked(False)
-
-        # controls for output FPS and bitrate
-        self.fps_dial = QSpinBox()
-        self.fps_dial.setReadOnly(False)
-        self.fps_dial.setMinimumSize(40, 30)
-        self.fps_dial.setMinimum(1)
-        self.fps_dial.setMaximum(60)
-        self.fps_dial.setValue(cfg['output_fps'])
-        self.fps_dial.editingFinished.connect(controller.on_fps_dial_change)
-
-        self.bitrate_dial = QSpinBox()
-        self.bitrate_dial.setReadOnly(False)
-        self.bitrate_dial.setMinimumSize(40, 30)
-        self.bitrate_dial.setMinimum(1)
-        self.bitrate_dial.setMaximum(100)
-        self.bitrate_dial.setValue(cfg['output_bitrate'])
-        self.bitrate_dial.editingFinished.connect(controller.on_bitrate_dial_change)
-
-        # Main canvas -> QLabel
-        #self.main_canvas = QLabel()
-        self.main_canvas = OverlayCanvas(controller)
-        self.main_canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.main_canvas.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.main_canvas.setMinimumSize(100, 100)
-
-        self.main_canvas.mousePressEvent = self.on_mouse_press
-        self.main_canvas.mouseMoveEvent = self.on_mouse_motion
-        self.main_canvas.setMouseTracking(True)  # Required for all-time tracking
-        self.main_canvas.mouseReleaseEvent = self.on_mouse_release
-
-        self.rubber_band = QRubberBand(QRubberBand.Rectangle, self.main_canvas)
-        self.origin_mouse_pos = QPoint()
-
-        # clearing memory
-        self.clear_all_mem_button = QPushButton('Reset all memory')
-        self.clear_all_mem_button.clicked.connect(controller.on_clear_memory)
-        self.clear_non_perm_mem_button = QPushButton('Reset non-permanent memory')
-        self.clear_non_perm_mem_button.clicked.connect(controller.on_clear_non_permanent_memory)
-
-        # displaying memory usage
-        self.perm_mem_gauge, self.perm_mem_gauge_layout = create_gauge('Permanent memory size')
-        self.work_mem_gauge, self.work_mem_gauge_layout = create_gauge('Working memory size')
-        self.long_mem_gauge, self.long_mem_gauge_layout = create_gauge('Long-term memory size')
-        self.gpu_mem_gauge, self.gpu_mem_gauge_layout = create_gauge(
-            'GPU mem. (all proc, w/ caching)')
-        self.torch_mem_gauge, self.torch_mem_gauge_layout = create_gauge(
-            'GPU mem. (torch, w/o caching)')
-
-        # Parameters setting
-        self.work_mem_min, self.work_mem_min_layout = create_parameter_box(
-            1, 100, 'Min. working memory frames', callback=controller.on_work_min_change)
-        self.work_mem_max, self.work_mem_max_layout = create_parameter_box(
-            2, 100, 'Max. working memory frames', callback=controller.on_work_max_change)
-        self.long_mem_max, self.long_mem_max_layout = create_parameter_box(
-            1000,
-            100000,
-            'Max. long-term memory size',
-            step=1000,
-            callback=controller.update_config)
-        self.mem_every_box, self.mem_every_box_layout = create_parameter_box(
-            1, 100, 'Memory frame every (r)', callback=controller.update_config)
-
-        # import mask/layer
-        self.import_mask_button = QPushButton('Import mask')
-        self.import_mask_button.clicked.connect(controller.on_import_mask)
-        self.import_layer_button = QPushButton('Import layer')
-        self.import_layer_button.clicked.connect(controller.on_import_layer)
-
-        # Console on the GUI
-        self.console = QPlainTextEdit()
-        self.console.setReadOnly(True)
-        self.console.setMinimumHeight(100)
-        self.console.setMaximumHeight(100)
-
-        # Tips for the users
-        self.tips = QTextEdit()
-        self.tips.setReadOnly(True)
-        self.tips.setTextInteractionFlags(Qt.NoTextInteraction)
-        self.tips.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        with open(Path(__file__).parent / 'TIPS.md', 'r') as f:
-            self.tips.setMarkdown(f.read())
-
-        self.fast_click_checkbox = QCheckBox("Modo rapido (clique)")
-        self.fast_click_checkbox.setChecked(False)
-        self.fast_click_checkbox.setToolTip(
-            "Desativa f-BRS e flip horizontal no RITM para cliques mais "
-            "rapidos, com leve perda de precisao."
-        )
-        self.fast_click_checkbox.stateChanged.connect(controller.on_fast_click_toggled)
-        self.fast_click_checkbox.setVisible(False)
-
-        navi = QHBoxLayout()
-
-        apply_fixed_size_policy = lambda x: x.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed) if x else None
-
-        # ---------------------------------------------------------
-        # BLOCO 1 (ESQUERDA): Interação e Propriedades do Objeto
-        # ---------------------------------------------------------
-        # ---------------------------------------------------------
-        # BLOCO 1 (ESQUERDA): Controle de Vídeo e Propriedades do Objeto
-        # ---------------------------------------------------------
-        interact_subbox = QVBoxLayout()
-        interact_subbox.setSpacing(8) # Espaço entre as linhas verticais
-
-        # Linha 1: Controles de Navegação (Timeline/Play/Undo/Resets)
-        video_nav_layout = QHBoxLayout()
-        video_nav_layout.addWidget(self.lcd)
-        video_nav_layout.addWidget(self.play_button)
-        video_nav_layout.addWidget(self.undo_button) # Undo movido para cá para poupar espaço vertical
-        video_nav_layout.addSpacing(10)
-        video_nav_layout.addWidget(self.reset_frame_button)
-        video_nav_layout.addWidget(self.reset_object_button)
-
-        video_nav_layout.addSpacing(20)
-        #video_nav_layout.addLayout(self.brush_size_layout)
-
-        video_nav_layout.addStretch(1) # Mantém tudo à esquerda
-        
-        # Linha 2 e 3: Propriedades do Objeto (Usando Grid para alinhar colunas)
-        obj_props_grid = QGridLayout()
-        obj_props_grid.setContentsMargins(0, 0, 0, 0)
-        obj_props_grid.setHorizontalSpacing(10)
-
-        # Fila A: Identificação
-        obj_props_grid.addWidget(QLabel('ID:'), 0, 0)
-        obj_props_grid.addWidget(self.object_dial, 0, 1)
-        obj_props_grid.addWidget(self.add_object_button, 0, 2)
-        obj_props_grid.addWidget(self.object_color, 0, 3)
-        self.object_label_edit.setMinimumWidth(150) # Dá mais espaço para o nome
-        obj_props_grid.addWidget(self.object_label_edit, 0, 4, 1, 2) # Estende o label
-
-        # Fila B: Metadados (Model, Size, Side, Ref)
-        obj_props_grid.addWidget(self.object_model_edit, 1, 0, 1, 2) # Ocupa 2 colunas
-        obj_props_grid.addWidget(self.object_size_edit, 1, 2)
-        obj_props_grid.addWidget(self.inverted_checkbox, 1, 3)
-        obj_props_grid.addWidget(self.reference_checkbox, 1, 4)
-        obj_props_grid.addWidget(self.remove_object_button, 1, 5) # Botão perigoso no final da linha
-
-        interact_subbox.addLayout(video_nav_layout)
-        interact_subbox.addLayout(obj_props_grid)
-        navi.addLayout(interact_subbox)
-
-        # Ajuste de política de tamanho para evitar que os widgets "estiquem" estranhamente
-        for i in range(video_nav_layout.count()):
-            item = video_nav_layout.itemAt(i).widget()
-            if item: apply_fixed_size_policy(item)
-
-        # ---------------------------------------------------------
-        # BLOCO 2 (MEIO): Visualização e Exportação + Conexões (QStackedWidget)
-        # ---------------------------------------------------------
-        overlay_topbox = QHBoxLayout()
-        overlay_botbox = QHBoxLayout()
-
-        overlay_topbox.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        overlay_botbox.setAlignment(Qt.AlignmentFlag.AlignLeft)
-
-        overlay_topbox.addWidget(QLabel('Vis:'))
-        overlay_topbox.addWidget(self.combo)
-        overlay_topbox.addWidget(self.save_soft_mask_checkbox)
-        overlay_topbox.addWidget(self.export_binary_button)
-
-        overlay_botbox.addWidget(QLabel('Save:'))
-        overlay_botbox.addWidget(self.save_visualization_combo)
-        overlay_botbox.addWidget(self.export_video_button)
-        overlay_botbox.addWidget(QLabel('FPS:'))
-        overlay_botbox.addWidget(self.fps_dial)
-        overlay_botbox.addWidget(QLabel('Mbps:'))
-        overlay_botbox.addWidget(self.bitrate_dial)
-
-        apply_to_all_children_widget(overlay_topbox, apply_fixed_size_policy)
-        apply_to_all_children_widget(overlay_botbox, apply_fixed_size_policy)
-
-        # Page 0: Vis/Export (existing)
-        overlay_page = QWidget()
-        overlay_page_layout = QVBoxLayout(overlay_page)
-        overlay_page_layout.setContentsMargins(0, 0, 0, 0)
-        overlay_page_layout.addLayout(overlay_topbox)
-        overlay_page_layout.addLayout(overlay_botbox)
-        overlay_page_layout.addStretch(1)
-
-        # Page 1: Connections
-        connections_page = QWidget()
-        connections_page_layout = QVBoxLayout(connections_page)
-        connections_page_layout.setContentsMargins(0, 0, 0, 0)
-
-        conn_top = QHBoxLayout()
-        self.conn_combo = QComboBox()
-        self.conn_add_button = QPushButton("Add")
-        self.conn_add_button.clicked.connect(self._on_add_connection_clicked)
-        conn_top.addWidget(self.conn_combo)
-        conn_top.addWidget(self.conn_add_button)
-
-        conn_abstract = QHBoxLayout()
-        self.conn_add_pipe_button = QPushButton("Add Pipe")
-        self.conn_add_pipe_button.clicked.connect(
-            lambda: controller.on_add_abstract_connection("pipe"))
-        self.conn_add_none_button = QPushButton("Add None")
-        self.conn_add_none_button.clicked.connect(
-            lambda: controller.on_add_abstract_connection("none"))
-        conn_abstract.addWidget(self.conn_add_pipe_button)
-        conn_abstract.addWidget(self.conn_add_none_button)
-        conn_abstract.addStretch(1)
-
-        self.conn_list_widget = QWidget()
-        self.conn_list_layout = QHBoxLayout(self.conn_list_widget)
-        self.conn_list_layout.setContentsMargins(0, 0, 0, 0)
-        self.conn_list_layout.addWidget(QLabel("Connections:"))
-
-        self.conn_max_spinbox = QSpinBox()
-        self.conn_max_spinbox.setMinimum(0)
-        self.conn_max_spinbox.setMaximum(4)
-        self.conn_max_spinbox.setFixedWidth(55)
-        self.conn_max_spinbox.valueChanged.connect(controller.on_possible_connections_changed)
-
-        connections_page_layout.addLayout(conn_top)
-        connections_page_layout.addLayout(conn_abstract)
-        connections_page_layout.addWidget(self.conn_list_widget)
-        conn_max_row = QHBoxLayout()
-        conn_max_row.addWidget(QLabel("Max conn:"))
-        conn_max_row.addWidget(self.conn_max_spinbox)
-        conn_max_row.addStretch(1)
-        connections_page_layout.addLayout(conn_max_row)
-        connections_page_layout.addStretch(1)
-
-        # Central stack
-        self.central_stack = QStackedWidget()
-        self.central_stack.addWidget(overlay_page)      # index 0
-        self.central_stack.addWidget(connections_page)  # index 1
-        self.central_stack.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-        navi.addWidget(self.central_stack)
-
-        navi.addSpacing(15)
-
-        # ---------------------------------------------------------
-        # BLOCO 3 (DIREITA): Controles de Propagação
-        # ---------------------------------------------------------
-        control_subbox = QVBoxLayout()
-        control_topbox = QHBoxLayout()
-        control_botbox = QHBoxLayout()
-        
-        control_topbox.addWidget(self.commit_button)
-        control_topbox.addWidget(self.propagate_forward_selected_button)
-        control_topbox.addWidget(self.forward_run_button)
-        control_topbox.addWidget(self.backward_run_button)
-        
-        control_botbox.addWidget(self.progressbar)
-        
-        control_subbox.addLayout(control_topbox)
-        control_subbox.addLayout(control_botbox)
-        navi.addLayout(control_subbox)
-        
-        navi.addStretch(1)
-
-        # Drawing area main canvas
-        draw_area = QHBoxLayout()
-        draw_area.addWidget(self.main_canvas, 4)
-
-        # right area
-        right_area = QVBoxLayout()
-        right_area.setAlignment(Qt.AlignmentFlag.AlignBottom)
-        right_area.addWidget(self.tips)
-        right_area.addWidget(self.fast_click_checkbox)
-        # right_area.addStretch(1)
-        # right_area.addLayout(self.brush_size_layout)
-
-        # Parameters
-        right_area.addLayout(self.perm_mem_gauge_layout)
-        right_area.addLayout(self.work_mem_gauge_layout)
-        right_area.addLayout(self.long_mem_gauge_layout)
-        right_area.addLayout(self.gpu_mem_gauge_layout)
-        right_area.addLayout(self.torch_mem_gauge_layout)
-        right_area.addWidget(self.clear_all_mem_button)
-        right_area.addWidget(self.clear_non_perm_mem_button)
-        right_area.addLayout(self.work_mem_min_layout)
-        right_area.addLayout(self.work_mem_max_layout)
-        right_area.addLayout(self.long_mem_max_layout)
-        right_area.addLayout(self.mem_every_box_layout)
-
-        # import mask/layer
-        import_area = QHBoxLayout()
-        import_area.setAlignment(Qt.AlignmentFlag.AlignBottom)
-        import_area.addWidget(self.import_mask_button)
-        import_area.addWidget(self.import_layer_button)
-        right_area.addLayout(import_area)
-
-        brush_label_row = QHBoxLayout()
-        brush_label_row.addWidget(QLabel("Brush / Eraser Size:"))
-        brush_label_row.addWidget(self.brush_size_dial)
-        right_area.addLayout(brush_label_row)
-
-        # console
-        right_area.addWidget(self.console)
-
-        draw_area.addLayout(right_area, 1)
-
-        layout = QVBoxLayout()
-        layout.setMenuBar(self.menu_bar)
-        layout.addLayout(draw_area)
-        layout.addWidget(self.tl_slider)
-        layout.addLayout(navi)
-        layout.setContentsMargins(5, 5, 5, 15)
-        self.setLayout(layout)
+        self._list_refresh_pending = False
+        self._build_actions(controller)
+        self._build_widgets(controller, cfg)
+        self._build_menus(controller, cfg)
+        self._build_layout(controller)
+        self._build_shortcuts(controller)
 
         # timer to play video
         self.timer = QTimer()
@@ -710,6 +170,623 @@ class GUI(QWidget):
         self.gpu_timer.timeout.connect(controller.on_gpu_timer)
         self.gpu_timer.setInterval(2000)
         self.gpu_timer.start()
+
+        self.apply_theme(load_theme())
+        self.toggle_mode_ui('annotation')
+
+    # ------------------------------------------------------------------ construction
+    def _build_actions(self, controller):
+        # Modes: no menu; the segmented control and Ctrl+1/2/3 drive them.
+        self.mode_action_group = QActionGroup(self)
+        self.mode_action_group.setExclusive(True)
+        self.act_annotation = QAction("Annotation", self)
+        self.act_annotation.setCheckable(True)
+        self.act_annotation.setChecked(True)
+        self.act_annotation.setShortcut("Ctrl+1")
+        self.act_annotation.triggered.connect(lambda: controller.set_app_mode('annotation'))
+        self.act_view = QAction("Visualization", self)
+        self.act_view.setCheckable(True)
+        self.act_view.setShortcut("Ctrl+2")
+        self.act_view.triggered.connect(lambda: controller.set_app_mode('view'))
+        self.act_connection = QAction("Connections", self)
+        self.act_connection.setCheckable(True)
+        self.act_connection.setShortcut("Ctrl+3")
+        self.act_connection.triggered.connect(lambda: controller.set_app_mode('connection'))
+        for act in (self.act_annotation, self.act_view, self.act_connection):
+            self.mode_action_group.addAction(act)
+            self.addAction(act)  # keeps the shortcut alive without a menu
+
+        # Selection tools: Click/Brush/Eraser live in Tools; Box (W) only keeps its shortcut.
+        self.selection_action_group = QActionGroup(self)
+        self.selection_action_group.setExclusive(True)
+        self.act_sel_click = QAction("Click", self)
+        self.act_sel_click.setCheckable(True)
+        self.act_sel_click.setChecked(True)
+        self.act_sel_click.setShortcut("Q")
+        self.act_sel_click.triggered.connect(lambda: controller.set_selection_tool('click'))
+        self.act_sel_bbox = QAction("Box", self)
+        self.act_sel_bbox.setCheckable(True)
+        self.act_sel_bbox.setShortcut("W")
+        self.act_sel_bbox.triggered.connect(lambda: controller.set_selection_tool('bbox'))
+        self.act_sel_brush = QAction("Brush", self)
+        self.act_sel_brush.setCheckable(True)
+        self.act_sel_brush.setShortcut("E")
+        self.act_sel_brush.triggered.connect(lambda: controller.set_selection_tool('brush'))
+        self.act_sel_eraser = QAction("Eraser", self)
+        self.act_sel_eraser.setCheckable(True)
+        self.act_sel_eraser.setShortcut("R")
+        self.act_sel_eraser.triggered.connect(lambda: controller.set_selection_tool('eraser'))
+        for act in (self.act_sel_click, self.act_sel_bbox, self.act_sel_brush, self.act_sel_eraser):
+            self.selection_action_group.addAction(act)
+        self.addAction(self.act_sel_bbox)
+
+        # Model selection: RITM is fixed, the actions stay for the controller's sake.
+        self.model_action_group = QActionGroup(self)
+        self.model_action_group.setExclusive(True)
+        self.act_ritm = QAction("RITM (local)", self)
+        self.act_ritm.setCheckable(True)
+        self.act_ritm.setChecked(True)
+        self.act_ritm.triggered.connect(lambda: controller.set_segmentation_model('RITM'))
+        self.act_sam2 = QAction("SAM2 (API)", self)
+        self.act_sam2.setCheckable(True)
+        self.act_sam2.triggered.connect(lambda: controller.set_segmentation_model('SAM2'))
+        self.model_action_group.addAction(self.act_ritm)
+        self.model_action_group.addAction(self.act_sam2)
+
+        self.act_configure_scale = QAction("Configure scale…", self)
+        self.act_configure_scale.triggered.connect(controller.on_configure_scale)
+
+        self.act_load_yolo = QAction("Load YOLO JSON…", self)
+        self.act_load_yolo.triggered.connect(controller.on_load_yolo_json)
+        self.act_toggle_yolo = QAction("Show suggestions", self)
+        self.act_toggle_yolo.setCheckable(True)
+        self.act_toggle_yolo.setChecked(True)
+        self.act_toggle_yolo.toggled.connect(controller.on_toggle_yolo)
+
+    def _build_widgets(self, controller, cfg):
+        # Brush/eraser size (shared by both tools), mirrored by a slider in the brush bar.
+        self.brush_size_dial, self.brush_size_layout = create_parameter_box(
+            1, 200, 'Brush size', step=1, callback=self.on_brush_size_change)
+        self.brush_size_dial.setSuffix(" px")
+        self.brush_size_dial.blockSignals(True)
+        self.brush_size_dial.setValue(10)
+        self.brush_size_dial.blockSignals(False)
+        self.brush_size_slider = QSlider(Qt.Orientation.Horizontal)
+        self.brush_size_slider.setRange(1, 200)
+        self.brush_size_slider.setValue(10)
+        self.brush_size_slider.setFixedWidth(160)
+        self.brush_size_slider.valueChanged.connect(self.brush_size_dial.setValue)
+        self.brush_size_dial.valueChanged.connect(self._sync_brush_slider)
+
+        self.play_button = QPushButton('▶')
+        self.play_button.setToolTip("Play video")
+        self.play_button.clicked.connect(self.on_play_video)
+
+        self.undo_button = QPushButton("Undo (Ctrl+Z)")
+        self.undo_button.clicked.connect(controller.on_undo_delete)
+
+        self.commit_button = QPushButton('Commit to permanent memory')
+        self.commit_button.clicked.connect(controller.on_commit)
+
+        # TODO: Decide whether Auto-Init Frame (YOLO) is dead code or future work
+        self.init_frame_button = QPushButton('Auto-Init Frame (YOLO)')
+        self.init_frame_button.clicked.connect(controller.on_init_frame_from_yolo)
+        self.init_frame_button.setToolTip("Automatically generates masks for all YOLO detections in this frame")
+
+        self.propagate_forward_selected_button = QPushButton('Selected only ▶')
+        self.propagate_forward_selected_button.clicked.connect(controller.on_propagate_forward_selected)
+        self.propagate_forward_selected_button.setToolTip("Propagate forward only the selected object's mask")
+
+        self.export_video_button = QPushButton('Export as video')
+        self.export_video_button.clicked.connect(controller.on_export_visualization)
+        self.export_binary_button = QPushButton('Export binary masks')
+        self.export_binary_button.clicked.connect(controller.on_export_binary)
+
+        self.forward_run_button = QPushButton(self.FORWARD_TEXT)
+        self.forward_run_button.setProperty("primary", True)
+        self.forward_run_button.setToolTip("Propagate forward (F)")
+        self.forward_run_button.clicked.connect(controller.on_forward_propagation)
+
+        self.backward_run_button = QPushButton(self.BACKWARD_TEXT)
+        self.backward_run_button.setToolTip("Propagate backward (B)")
+        self.backward_run_button.clicked.connect(controller.on_backward_propagation)
+
+        # universal progressbar (visible only while propagating)
+        self.progressbar = QProgressBar()
+        self.progressbar.setMinimum(0)
+        self.progressbar.setMaximum(100)
+        self.progressbar.setValue(0)
+        self.progressbar.setTextVisible(False)
+        self.progressbar.setVisible(False)
+
+        self.reset_frame_button = QPushButton('Clear frame')
+        self.reset_frame_button.clicked.connect(controller.on_reset_mask)
+        self.reset_object_button = QPushButton('Clear object')
+        self.reset_object_button.clicked.connect(controller.on_reset_object)
+
+        self.remove_object_button = QPushButton('Remove object (all frames)')
+        self.remove_object_button.clicked.connect(self._confirm_remove_object)
+
+        # frame field: the controller writes and parses "a / b" here
+        self.lcd = QLineEdit()
+        self.lcd.setObjectName("frameField")
+        self.lcd.setMaximumHeight(28)
+        self.lcd.setFixedWidth(110)
+        self.lcd.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lcd.setToolTip("Type a frame number and press Enter")
+        self.lcd.setText('{: 5d} / {: 5d}'.format(0, controller.T - 1))
+        self.lcd.returnPressed.connect(controller.on_jump_to_frame)
+
+        # current object id (hidden; the object list replaces it)
+        self.object_dial = QSpinBox()
+        self.object_dial.setReadOnly(False)
+        self.object_dial.setMinimum(1)
+        self.object_dial.setMaximum(controller.num_objects)
+        self.object_dial.editingFinished.connect(controller.on_object_dial_change)
+
+        self.add_object_button = QPushButton("＋ New object")
+        self.add_object_button.clicked.connect(controller.on_add_object)
+
+        self.object_color = QLabel()
+        self.object_color.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.frame_name = QLabel()
+
+        self.object_label_edit = QLineEdit()
+        self.object_label_edit.setPlaceholderText("Class…")
+        self.object_label_edit.editingFinished.connect(controller.on_label_changed)
+        self.object_label_edit.editingFinished.connect(self.refresh_object_list)
+
+        self.object_model_edit = QLineEdit()
+        self.object_model_edit.setPlaceholderText("Model family…")
+        self.object_model_edit.editingFinished.connect(controller.on_model_changed)
+
+        self.object_size_edit = QLineEdit()
+        self.object_size_edit.setPlaceholderText("DN…")
+        self.object_size_edit.editingFinished.connect(controller.on_size_changed)
+
+        self.reference_checkbox = QCheckBox("Reference")
+        self.reference_checkbox.stateChanged.connect(controller.on_reference_changed)
+
+        self.inverted_checkbox = QCheckBox("Inverted")
+        self.inverted_checkbox.stateChanged.connect(controller.on_inverted_changed)
+
+        # timeline slider
+        self.tl_slider = QSlider(Qt.Orientation.Horizontal)
+        self.tl_slider.valueChanged.connect(controller.on_slider_update)
+        self.tl_slider.setMinimum(0)
+        self.tl_slider.setMaximum(controller.T - 1)
+        self.tl_slider.setValue(0)
+
+        # visualization / export settings
+        self.combo = QComboBox(self)
+        for name in ("mask", "davis", "fade", "light", "popup", "layer", "rgba"):
+            self.combo.addItem(name)
+        self.combo.setCurrentText('davis')
+        self.combo.currentTextChanged.connect(controller.set_vis_mode)
+
+        self.save_visualization_combo = QComboBox(self)
+        self.save_visualization_combo.addItem("None")
+        self.save_visualization_combo.addItem("Always")
+        self.save_visualization_combo.addItem("Propagation only (higher quality)")
+        self.save_visualization_combo.currentTextChanged.connect(
+            controller.on_set_save_visualization_mode)
+
+        self.save_soft_mask_checkbox = QCheckBox(self)
+        self.save_soft_mask_checkbox.toggled.connect(controller.on_save_soft_mask_toggle)
+        self.save_soft_mask_checkbox.setChecked(False)
+
+        self.fps_dial = QSpinBox()
+        self.fps_dial.setReadOnly(False)
+        self.fps_dial.setMinimum(1)
+        self.fps_dial.setMaximum(60)
+        self.fps_dial.setValue(cfg['output_fps'])
+        self.fps_dial.editingFinished.connect(controller.on_fps_dial_change)
+
+        self.bitrate_dial = QSpinBox()
+        self.bitrate_dial.setReadOnly(False)
+        self.bitrate_dial.setMinimum(1)
+        self.bitrate_dial.setMaximum(100)
+        self.bitrate_dial.setValue(cfg['output_bitrate'])
+        self.bitrate_dial.editingFinished.connect(controller.on_bitrate_dial_change)
+
+        # Main canvas
+        self.main_canvas = OverlayCanvas(controller)
+        self.main_canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.main_canvas.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.main_canvas.setMinimumSize(100, 100)
+        self.main_canvas.mousePressEvent = self.on_mouse_press
+        self.main_canvas.mouseMoveEvent = self.on_mouse_motion
+        self.main_canvas.setMouseTracking(True)  # Required for all-time tracking
+        self.main_canvas.mouseReleaseEvent = self.on_mouse_release
+
+        self.rubber_band = QRubberBand(QRubberBand.Rectangle, self.main_canvas)
+        self.origin_mouse_pos = QPoint()
+
+        # clearing memory (hidden; reached through the Advanced menu)
+        self.clear_all_mem_button = QPushButton('Reset all memory')
+        self.clear_all_mem_button.clicked.connect(controller.on_clear_memory)
+        self.clear_non_perm_mem_button = QPushButton('Reset non-permanent memory')
+        self.clear_non_perm_mem_button.clicked.connect(controller.on_clear_non_permanent_memory)
+
+        # memory / GPU usage
+        self.perm_mem_gauge, self.perm_mem_gauge_layout = create_gauge('Permanent memory')
+        self.work_mem_gauge, self.work_mem_gauge_layout = create_gauge('Working memory')
+        self.long_mem_gauge, self.long_mem_gauge_layout = create_gauge('Long-term memory')
+        self.gpu_mem_gauge, self.gpu_mem_gauge_layout = create_gauge(
+            'GPU memory (all processes, cached)')
+        self.torch_mem_gauge, self.torch_mem_gauge_layout = create_gauge(
+            'GPU memory (torch, uncached)')
+
+        # Cutie memory parameters
+        self.work_mem_min, self.work_mem_min_layout = create_parameter_box(
+            1, 100, 'Min. working memory frames', callback=controller.on_work_min_change)
+        self.work_mem_max, self.work_mem_max_layout = create_parameter_box(
+            2, 100, 'Max. working memory frames', callback=controller.on_work_max_change)
+        self.long_mem_max, self.long_mem_max_layout = create_parameter_box(
+            1000, 100000, 'Max. long-term memory size', step=1000,
+            callback=controller.update_config)
+        self.mem_every_box, self.mem_every_box_layout = create_parameter_box(
+            1, 100, 'Memory frame every (r)', callback=controller.update_config)
+
+        # import mask/layer (hidden)
+        self.import_mask_button = QPushButton('Import mask')
+        self.import_mask_button.clicked.connect(controller.on_import_mask)
+        self.import_layer_button = QPushButton('Import layer')
+        self.import_layer_button.clicked.connect(controller.on_import_layer)
+
+        # log console (Help → Show log console)
+        self.console = QPlainTextEdit()
+        self.console.setReadOnly(True)
+        self.console.setFixedHeight(110)
+        self.console.setVisible(False)
+
+        # tips (Help → Tips & shortcuts)
+        self.tips = QTextEdit()
+        self.tips.setReadOnly(True)
+        self.tips.setTextInteractionFlags(Qt.NoTextInteraction)
+        with open(Path(__file__).parent / 'TIPS.md', 'r') as f:
+            self.tips.setMarkdown(f.read())
+
+        self.fast_click_checkbox = QCheckBox("Fast click mode")
+        self.fast_click_checkbox.setChecked(False)
+        self.fast_click_checkbox.setToolTip(
+            "Disables f-BRS and horizontal flip in RITM for faster clicks, "
+            "with a slight loss of precision.")
+        self.fast_click_checkbox.stateChanged.connect(controller.on_fast_click_toggled)
+
+        # connections
+        self.conn_combo = QComboBox()  # hidden; on_mouse_press checks its popup
+        self.conn_add_button = QPushButton("Add")
+        self.conn_add_button.clicked.connect(self._on_add_connection_clicked)
+        self.conn_add_pipe_button = QPushButton("＋ Pipe")
+        self.conn_add_pipe_button.clicked.connect(
+            lambda: controller.on_add_abstract_connection("pipe"))
+        self.conn_add_none_button = QPushButton("＋ None")
+        self.conn_add_none_button.clicked.connect(
+            lambda: controller.on_add_abstract_connection("none"))
+        self.conn_max_spinbox = QSpinBox()
+        self.conn_max_spinbox.setMinimum(0)
+        self.conn_max_spinbox.setMaximum(4)
+        self.conn_max_spinbox.setFixedWidth(60)
+        self.conn_max_spinbox.valueChanged.connect(controller.on_possible_connections_changed)
+        self.conn_max_spinbox.valueChanged.connect(self._update_conn_count)
+        self._conn_total = 0
+
+        # Widgets the controller still drives but the layout no longer shows.
+        self._hidden_holder = QWidget(self)
+        self._hidden_holder.setVisible(False)
+        for widget in (self.undo_button, self.commit_button, self.init_frame_button,
+                       self.export_video_button, self.export_binary_button,
+                       self.remove_object_button, self.add_object_button,
+                       self.object_dial, self.object_color,
+                       self.frame_name, self.reference_checkbox, self.inverted_checkbox,
+                       self.clear_all_mem_button, self.clear_non_perm_mem_button,
+                       self.import_mask_button, self.import_layer_button,
+                       self.fast_click_checkbox, self.conn_combo, self.conn_add_button):
+            widget.setParent(self._hidden_holder)
+
+    def _build_menus(self, controller, cfg):
+        self.menu_bar = QMenuBar(self)
+
+        self.menu_workspace = self.menu_bar.addMenu("Workspace")
+        act_name = self.menu_workspace.addAction(str(cfg["workspace"]))
+        act_name.setEnabled(False)
+        act_name.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        self.menu_workspace.addSeparator()
+        self.menu_workspace.addAction(self.act_configure_scale)
+        self.menu_workspace.addSeparator()
+        act_quit = self.menu_workspace.addAction("Quit")
+        act_quit.setShortcut("Ctrl+Q")
+        act_quit.triggered.connect(self.close)
+
+        self.menu_object = self.menu_bar.addMenu("Object")
+        self.menu_object.addAction("New object").triggered.connect(self.add_object_button.click)
+        self._add_danger_action(self.menu_object, "Remove object (all frames)…",
+                                self._confirm_remove_object)
+
+        self.menu_tools = self.menu_bar.addMenu("Tools")
+        for act in (self.act_sel_click, self.act_sel_brush, self.act_sel_eraser):
+            self.menu_tools.addAction(act)
+
+        self.menu_export = self.menu_bar.addMenu("Export")
+        self.menu_export.addAction("Binary masks…").triggered.connect(
+            self.export_binary_button.click)
+        self.menu_export.addAction("Visualization video…").triggered.connect(
+            self.export_video_button.click)
+        self.menu_export.addSeparator()
+        self.menu_export.addAction("Export settings…").triggered.connect(
+            lambda: self.open_settings("Export"))
+
+        self.menu_advanced = self.menu_bar.addMenu("Advanced")
+        self.act_commit = self.menu_advanced.addAction("Commit to permanent memory")
+        self.act_commit.setShortcut("C")
+        self.act_commit.triggered.connect(controller.on_commit)
+        act_settings = self.menu_advanced.addAction("Environment settings…")
+        act_settings.setShortcut("Ctrl+,")
+        act_settings.triggered.connect(lambda: self.open_settings())
+        self.act_memory_monitor = self.menu_advanced.addAction("Show memory monitor")
+        self.act_memory_monitor.setCheckable(True)
+        self.act_memory_monitor.toggled.connect(self._toggle_memory_monitor)
+        self.menu_advanced.addSeparator()
+        self.menu_advanced.addAction("Reset non-permanent memory").triggered.connect(
+            self.clear_non_perm_mem_button.click)
+        self._add_danger_action(self.menu_advanced, "Reset all memory",
+                                self.clear_all_mem_button.click)
+
+        self.menu_help = self.menu_bar.addMenu("Help")
+        act_tips = self.menu_help.addAction("Tips && shortcuts")
+        act_tips.setShortcut("F1")
+        act_tips.triggered.connect(self._show_tips)
+        self.act_show_console = self.menu_help.addAction("Show log console")
+        self.act_show_console.setCheckable(True)
+        self.act_show_console.toggled.connect(self.console.setVisible)
+
+        # YOLO menu stays hidden, as before
+        self.menu_yolo = self.menu_bar.addMenu("YOLO")
+        self.menu_yolo.addAction(self.act_load_yolo)
+        self.menu_yolo.addAction(self.act_toggle_yolo)
+        self.menu_yolo.menuAction().setVisible(False)
+
+    def _add_danger_action(self, menu, text, slot):
+        """Menu entry drawn in the danger colour (QSS cannot colour a single QAction)."""
+        label = QLabel(text)
+        label.setObjectName("dangerItem")
+        action = QWidgetAction(menu)
+        action.setDefaultWidget(label)
+        action.triggered.connect(slot)
+
+        def on_release(_event):
+            menu.hide()
+            action.trigger()
+
+        label.mouseReleaseEvent = on_release
+        menu.addAction(action)
+        return action
+
+    def _build_layout(self, controller):
+        # --- top bar: mode switch, hint, theme toggle
+        self.mode_segmented = QWidget()
+        self.mode_segmented.setObjectName("segmented")
+        seg_layout = QHBoxLayout(self.mode_segmented)
+        seg_layout.setContentsMargins(2, 2, 2, 2)
+        seg_layout.setSpacing(2)
+        self.mode_annotation_button = QPushButton("Annotation")
+        self.mode_connection_button = QPushButton("Connections")
+        self.mode_button_group = QButtonGroup(self)
+        for button, mode in ((self.mode_annotation_button, 'annotation'),
+                             (self.mode_connection_button, 'connection')):
+            button.setCheckable(True)
+            button.clicked.connect(functools.partial(controller.set_app_mode, mode))
+            self.mode_button_group.addButton(button)
+            seg_layout.addWidget(button)
+        self.mode_annotation_button.setToolTip("Ctrl+1")
+        self.mode_connection_button.setToolTip("Ctrl+3")
+
+        self.mode_hint = QLabel()
+        self.mode_hint.setObjectName("hint")
+        self.theme_button = QPushButton("◐")
+        self.theme_button.setToolTip("Toggle light/dark theme")
+        self.theme_button.setFixedWidth(36)
+        self.theme_button.clicked.connect(self.toggle_theme)
+
+        topbar = QHBoxLayout()
+        topbar.addWidget(self.mode_segmented)
+        topbar.addSpacing(12)
+        topbar.addWidget(self.mode_hint)
+        topbar.addStretch(1)
+        topbar.addWidget(self.theme_button)
+
+        # --- left vertical toolbar
+        self.toolbar = QWidget()
+        self.toolbar.setObjectName("toolbar")
+        tb_layout = QVBoxLayout(self.toolbar)
+        tb_layout.setContentsMargins(4, 4, 4, 4)
+        self.tool_buttons = {}
+        for act, glyph, key in ((self.act_sel_click, "◉", "Q"), (self.act_sel_brush, "✎", "E"),
+                                (self.act_sel_eraser, "⌫", "R")):
+            button = QToolButton()
+            button.setText(f"{glyph}\n{key}")
+            button.setToolTip(f"{act.text()} ({key})")
+            button.setCheckable(True)
+            button.setFixedSize(44, 48)
+            button.clicked.connect(act.trigger)
+            button.clicked.connect(self._sync_tool_ui)  # re-check if the active tool was clicked
+            act.toggled.connect(self._sync_tool_ui)
+            self.tool_buttons[act] = button
+            tb_layout.addWidget(button)
+        tb_layout.addStretch(1)
+        self.act_sel_bbox.toggled.connect(self._sync_tool_ui)
+
+        # --- brush options bar (above the canvas, never over it)
+        self.brush_bar = QWidget()
+        self.brush_bar.setObjectName("panel")
+        bb = QHBoxLayout(self.brush_bar)
+        bb.setContentsMargins(10, 4, 10, 4)
+        self.brush_tool_label = QLabel()
+        self.brush_tool_label.setObjectName("strong")
+        self.brush_obj_swatch = QLabel()
+        self.brush_obj_swatch.setFixedSize(12, 12)
+        self.brush_obj_label = QLabel()
+        bb.addWidget(self.brush_tool_label)
+        bb.addSpacing(12)
+        bb.addWidget(self.brush_obj_swatch)
+        bb.addWidget(self.brush_obj_label)
+        bb.addSpacing(16)
+        bb.addWidget(QLabel("Size"))
+        bb.addWidget(self.brush_size_slider)
+        bb.addWidget(self.brush_size_dial)
+        brackets = QLabel("[ ]")
+        brackets.setObjectName("muted")
+        brackets.setToolTip("[ and ] change the size")
+        bb.addWidget(brackets)
+        bb.addStretch(1)
+
+        center = QVBoxLayout()
+        center.setSpacing(6)
+        center.addWidget(self.brush_bar)
+        center.addWidget(self.main_canvas, 1)
+
+        # --- inspector
+        self.object_panel = ObjectPanel()
+        self.object_panel.setFixedWidth(290)
+        self.object_panel.object_activated.connect(controller.hit_number_key)
+        self.object_panel.connect_requested.connect(self._connect_from_list)
+        self.object_panel.new_button.clicked.connect(self.add_object_button.click)
+
+        active_header = QHBoxLayout()
+        self.active_swatch = QLabel()
+        self.active_swatch.setFixedSize(14, 14)
+        self.active_title = QLabel()
+        self.active_title.setObjectName("strong")
+        active_header.addWidget(self.active_swatch)
+        active_header.addWidget(self.active_title)
+        active_header.addStretch(1)
+        props = QFormLayout()
+        props.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        props.setFormAlignment(Qt.AlignmentFlag.AlignLeft)
+        props.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        props.addRow("Class", self.object_label_edit)
+        props.addRow("Model family", self.object_model_edit)
+        props.addRow("DN", self.object_size_edit)
+        clear_row = QHBoxLayout()
+        clear_row.addWidget(self.reset_object_button)
+        clear_row.addWidget(self.reset_frame_button)
+        self.object_panel.props_layout.addLayout(active_header)
+        self.object_panel.props_layout.addLayout(props)
+        self.object_panel.props_layout.addLayout(clear_row)
+
+        abstract_row = QHBoxLayout()
+        abstract_row.addWidget(self.conn_add_pipe_button)
+        abstract_row.addWidget(self.conn_add_none_button)
+        max_row = QHBoxLayout()
+        max_row.addWidget(QLabel("Max connections"))
+        max_row.addStretch(1)
+        max_row.addWidget(self.conn_max_spinbox)
+        self.object_panel.conn_actions_layout.addLayout(abstract_row)
+        self.object_panel.conn_actions_layout.addLayout(max_row)
+
+        # memory monitor (Advanced → Show memory monitor), collapsed by default
+        self.memory_monitor = QWidget()
+        self.memory_monitor.setObjectName("panel")
+        self.memory_monitor_layout = QVBoxLayout(self.memory_monitor)
+        self.memory_monitor_layout.addWidget(QLabel("Memory"))
+        self.memory_monitor.setVisible(False)
+
+        right = QVBoxLayout()
+        right.addWidget(self.object_panel, 1)
+        right.addWidget(self.memory_monitor)
+
+        body = QHBoxLayout()
+        body.addWidget(self.toolbar)
+        body.addLayout(center, 1)
+        body.addLayout(right)
+
+        # --- footer
+        timeline_row = QHBoxLayout()
+        timeline_row.addWidget(self.play_button)
+        timeline_row.addWidget(self.lcd)
+        timeline_row.addWidget(self.tl_slider, 1)
+
+        self.propagate_row = QWidget()
+        prop = QHBoxLayout(self.propagate_row)
+        prop.setContentsMargins(0, 0, 0, 0)
+        prop.addStretch(1)
+        prop_label = QLabel("PROPAGATE")
+        prop_label.setObjectName("sectionTitle")
+        prop.addWidget(prop_label)
+        prop.addWidget(self.backward_run_button)
+        prop.addWidget(self.propagate_forward_selected_button)
+        prop.addWidget(self.forward_run_button)
+
+        layout = QVBoxLayout()
+        layout.setMenuBar(self.menu_bar)
+        layout.addLayout(topbar)
+        layout.addLayout(body, 1)
+        layout.addLayout(timeline_row)
+        layout.addWidget(self.propagate_row)
+        layout.addWidget(self.progressbar)
+        layout.addWidget(self.console)
+        layout.setContentsMargins(8, 4, 8, 8)
+        self.setLayout(layout)
+
+        self._build_settings_dialog(controller)
+
+    def _build_settings_dialog(self, controller):
+        def page(*layouts):
+            widget = QWidget()
+            box = QVBoxLayout(widget)
+            for item in layouts:
+                box.addLayout(item)
+            box.addStretch(1)
+            return widget, box
+
+        # Memory gauges are wrapped so they can move between this page and the monitor.
+        self._memory_gauges = []
+        for gauge_layout in (self.perm_mem_gauge_layout, self.work_mem_gauge_layout,
+                             self.long_mem_gauge_layout):
+            holder = QWidget()
+            gauge_layout.setContentsMargins(0, 0, 0, 0)
+            holder.setLayout(gauge_layout)
+            self._memory_gauges.append(holder)
+        self._memory_gauges_slot = QVBoxLayout()
+        memory_page, _ = page(self.work_mem_min_layout, self.work_mem_max_layout,
+                              self.long_mem_max_layout, self.mem_every_box_layout,
+                              self._memory_gauges_slot)
+        self._place_memory_gauges(self._memory_gauges_slot)
+
+        export_form = QFormLayout()
+        export_form.addRow("Visualization", self.combo)
+        export_form.addRow("Save visualization", self.save_visualization_combo)
+        export_form.addRow("Save soft mask", self.save_soft_mask_checkbox)
+        export_form.addRow("FPS", self.fps_dial)
+        export_form.addRow("Bitrate (Mbps)", self.bitrate_dial)
+        export_page, _ = page(export_form)
+
+        scale_button = QPushButton("Configure scale…")
+        scale_button.clicked.connect(controller.on_configure_scale)
+        scale_row = QHBoxLayout()
+        scale_row.addWidget(scale_button)
+        scale_row.addStretch(1)
+        workspace_page, _ = page(scale_row)
+
+        resources_page, _ = page(self.gpu_mem_gauge_layout, self.torch_mem_gauge_layout)
+
+        self.settings_dialog = SettingsDialog(self, [("Memory (Cutie)", memory_page),
+                                                     ("Export", export_page),
+                                                     ("Workspace", workspace_page),
+                                                     ("Resources (GPU)", resources_page)])
+
+    def _build_shortcuts(self, controller):
+        QShortcut(QKeySequence(Qt.Key.Key_BracketLeft), self).activated.connect(
+            lambda: self._change_brush_size(-5))
+        QShortcut(QKeySequence(Qt.Key.Key_BracketRight), self).activated.connect(
+            lambda: self._change_brush_size(+5))
+        QShortcut(QKeySequence("Ctrl+Shift+X"), self).activated.connect(
+            controller.on_clear_polyline)
+        QShortcut(QKeySequence(Qt.Key.Key_P), self).activated.connect(
+            controller.on_apply_polyline_to_current_frame)
+        QShortcut(QKeySequence(Qt.Key.Key_O), self).activated.connect(
+            controller.on_apply_exclusion_polygon)
 
         # Objects shortcuts
         for i in range(1, controller.num_objects + 1):
@@ -724,38 +801,112 @@ class GUI(QWidget):
                     self).activated.connect(functools.partial(controller.on_prev_frame, 10))
         QShortcut(QKeySequence(Qt.Key.Key_Right | Qt.KeyboardModifier.ShiftModifier),
                     self).activated.connect(functools.partial(controller.on_next_frame, 10))
-        
+
         # first/last frame shortcuts
         QShortcut(QKeySequence(Qt.Key.Key_Left | Qt.KeyboardModifier.AltModifier),
                     self).activated.connect(functools.partial(controller.on_prev_frame, 999999))
         QShortcut(QKeySequence(Qt.Key.Key_Right | Qt.KeyboardModifier.AltModifier),
                     self).activated.connect(functools.partial(controller.on_next_frame, 999999))
-        
-        # commit to permanent memory shortcut
-        QShortcut(QKeySequence(Qt.Key.Key_C), self).activated.connect(controller.on_commit)
 
-        # --- NOVO: Undo Shortcut ---
+        # Undo
         self.undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self)
         self.undo_shortcut.activated.connect(controller.on_undo_delete)
-        
+
         # propagate forward/backward/pause shortcuts
         QShortcut(QKeySequence(Qt.Key.Key_F), self).activated.connect(controller.on_forward_propagation)
         QShortcut(QKeySequence(Qt.Key.Key_Space), self).activated.connect(controller.on_forward_propagation)
         QShortcut(QKeySequence(Qt.Key.Key_B), self).activated.connect(controller.on_backward_propagation)
+        # C (commit) and Ctrl+Q (quit) are menu-action shortcuts.
 
-        # quit shortcut
-        QShortcut(QKeySequence("Ctrl+Q"), self).activated.connect(self.close)
+    # ------------------------------------------------------------------ chrome helpers
+    def apply_theme(self, theme: str):
+        QApplication.instance().setStyleSheet(stylesheet(theme))
+        self.theme = theme
+        save_theme(theme)
+
+    def toggle_theme(self):
+        self.apply_theme('light' if self.theme == 'dark' else 'dark')
+
+    def refresh_object_list(self):
+        """Coalesced: the controller often calls several update_* in a row (e.g. hit_number_key)."""
+        if not self._list_refresh_pending:
+            self._list_refresh_pending = True
+            QTimer.singleShot(0, self._refresh_object_list_now)
+
+    def _refresh_object_list_now(self):
+        self._list_refresh_pending = False
+        ctrl = self.controller
+        entries = build_entries(ctrl.num_objects, getattr(ctrl, 'object_labels', {}),
+                                getattr(ctrl, 'object_connections', {}), ctrl.curr_object,
+                                davis_palette_np)
+        self.object_panel.refresh(entries, ctrl.curr_object)
+
+    def open_settings(self, page: str = "Memory (Cutie)"):
+        if not self.memory_monitor.isVisible():
+            self._place_memory_gauges(self._memory_gauges_slot)
+        self.settings_dialog.show_page(page)
+
+    def _place_memory_gauges(self, layout):
+        for holder in self._memory_gauges:
+            layout.addWidget(holder)  # reparents
+
+    def _toggle_memory_monitor(self, visible: bool):
+        self._place_memory_gauges(self.memory_monitor_layout if visible
+                                  else self._memory_gauges_slot)
+        self.memory_monitor.setVisible(visible)
+
+    def _show_tips(self):
+        if not hasattr(self, '_tips_dialog'):
+            self._tips_dialog = QDialog(self)
+            self._tips_dialog.setWindowTitle("Tips & shortcuts")
+            self._tips_dialog.resize(560, 640)
+            QVBoxLayout(self._tips_dialog).addWidget(self.tips)
+        self._tips_dialog.show()
+        self._tips_dialog.raise_()
+
+    def _confirm_remove_object(self):
+        if not self.remove_object_button.isEnabled():
+            return
+        answer = QMessageBox.question(
+            self, "Remove object",
+            f"Remove object {self.controller.curr_object} from all frames?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel)
+        if answer == QMessageBox.StandardButton.Yes:
+            self.controller.on_remove_object_all_frames()
+
+    def _connect_from_list(self, peer_id: int):
+        self.controller.on_add_connection(peer_id)
+        self.controller.show_current_frame()
+
+    def _sync_brush_slider(self, value: int):
+        self.brush_size_slider.blockSignals(True)
+        self.brush_size_slider.setValue(value)
+        self.brush_size_slider.blockSignals(False)
+
+    def _sync_tool_ui(self, *_):
+        for act, button in self.tool_buttons.items():
+            button.setChecked(act.isChecked())
+        tool = ("Brush" if self.act_sel_brush.isChecked()
+                else "Eraser" if self.act_sel_eraser.isChecked() else None)
+        self.brush_tool_label.setText(tool or "")
+        self.brush_bar.setVisible(tool is not None and self.controller.app_mode != 'connection')
+
+    def _update_conn_count(self, *_):
+        self.object_panel.conn_count.setText(f"{self._conn_total} / {self.conn_max_spinbox.value()}")
 
     def _change_brush_size(self, delta: int):
         new_val = max(1, min(200, self.brush_size_dial.value() + delta))
         self.brush_size_dial.blockSignals(True)
         self.brush_size_dial.setValue(new_val)
         self.brush_size_dial.blockSignals(False)
+        self._sync_brush_slider(new_val)
         self.controller.brush_size = new_val
         self.text(f"Brush: {new_val}px")
 
     def toggle_mode_ui(self, mode: str):
         is_annotation = (mode == 'annotation')
+        is_connection = (mode == 'connection')
 
         widgets_to_toggle = [
             self.commit_button,
@@ -781,15 +932,23 @@ class GUI(QWidget):
         for widget in widgets_to_toggle:
             widget.setEnabled(is_annotation)
 
-        if mode == 'annotation':
-            self.act_annotation.setChecked(True)
-            self.central_stack.setCurrentIndex(0)
-        elif mode == 'view':
-            self.act_view.setChecked(True)
-            self.central_stack.setCurrentIndex(0)
-        elif mode == 'connection':
-            self.act_connection.setChecked(True)
-            self.central_stack.setCurrentIndex(1)
+        {'annotation': self.act_annotation, 'view': self.act_view,
+         'connection': self.act_connection}[mode].setChecked(True)
+
+        # View mode (Ctrl+2) has no segment of its own and uses the Annotation layout.
+        self.mode_button_group.setExclusive(False)
+        self.mode_annotation_button.setChecked(is_annotation)
+        self.mode_connection_button.setChecked(is_connection)
+        self.mode_button_group.setExclusive(True)
+
+        self.mode_hint.setText(self.MODE_HINTS[mode])
+        self.toolbar.setVisible(not is_connection)
+        self.propagate_row.setVisible(not is_connection)
+        self.object_panel.set_mode(mode)
+        self._sync_tool_ui()
+        # Redraw so the Spotlight appears/disappears right away (set_app_mode doesn't repaint).
+        if getattr(self.controller, 'vis_image', None) is not None:
+            self.controller.update_canvas()
 
     def _on_add_connection_clicked(self):
         peer_id = self.conn_combo.currentData()
@@ -797,12 +956,13 @@ class GUI(QWidget):
             self.controller.on_add_connection(peer_id)
 
     def update_connections_ui(self, obj_id: int):
+        labels = self.controller.object_labels
         self.conn_combo.blockSignals(True)
         self.conn_combo.clear()
         for i in range(1, self.controller.num_objects + 1):
             if i == obj_id:
                 continue
-            label = self.controller.object_labels.get(i, "")
+            label = labels.get(i, "")
             model = self.controller.object_models.get(i, "")
             size = self.controller.object_sizes.get(i, "")
             text = f"ID: {i}"
@@ -815,36 +975,29 @@ class GUI(QWidget):
             self.conn_combo.addItem(text, i)
         self.conn_combo.blockSignals(False)
 
-        # Clear connection buttons (keep index 0: the "Connections:" label)
-        while self.conn_list_layout.count() > 1:
-            item = self.conn_list_layout.takeAt(1)
-            w = item.widget()
-            if w:
-                w.deleteLater()
-
         connections = self.controller.object_connections.get(obj_id, [])
+        chips = []
         abstract_counts: dict[str, int] = {}
         for entry in connections:
             if isinstance(entry, int):
-                btn = QPushButton(f"{entry} ×")
-                btn.clicked.connect(functools.partial(self.controller.on_remove_connection, entry))
-                self.conn_list_layout.addWidget(btn)
+                chips.append((f"{entry} {labels.get(entry, '')}".strip(),
+                              functools.partial(self.controller.on_remove_connection, entry)))
             else:
                 occurrence = abstract_counts.get(entry, 0)
                 abstract_counts[entry] = occurrence + 1
-                btn = QPushButton(f"{entry} ×")
-                btn.clicked.connect(
-                    functools.partial(
-                        self.controller.on_remove_abstract_connection, entry, occurrence
-                    )
-                )
-                self.conn_list_layout.addWidget(btn)
+                chips.append((entry.capitalize(), functools.partial(
+                    self.controller.on_remove_abstract_connection, entry, occurrence)))
+        self._conn_total = len(connections)
+        self.object_panel.set_connections(chips, "", title=f"{obj_id} · {labels.get(obj_id) or '—'}")
+        self._update_conn_count()
+        self.refresh_object_list()
 
     def update_possible_connections_ui(self, value: int, editable: bool) -> None:
         self.conn_max_spinbox.blockSignals(True)
         self.conn_max_spinbox.setValue(value)
         self.conn_max_spinbox.setEnabled(editable)
         self.conn_max_spinbox.blockSignals(False)
+        self._update_conn_count()
 
     def image_pos_to_pixel_pos(self, x, y):
         # Convert image coordinates back to screen coordinates for drawing
@@ -881,6 +1034,8 @@ class GUI(QWidget):
         self.object_label_edit.blockSignals(True)
         self.object_label_edit.setText(label_text)
         self.object_label_edit.blockSignals(False)
+        self.brush_obj_label.setText(label_text or '—')
+        self.refresh_object_list()
 
     def update_object_size(self, size_text: str):
         self.object_size_edit.blockSignals(True)
@@ -972,14 +1127,16 @@ class GUI(QWidget):
     def forward_propagation_start(self):
         self.backward_run_button.setEnabled(False)
         self.lcd.setReadOnly(True)
-        self.forward_run_button.setText('Pause propagation')
+        self.forward_run_button.setText(self.PAUSE_TEXT)
         self.propagate_forward_selected_button.setEnabled(False)
+        self.progressbar.setVisible(True)
 
     def backward_propagation_start(self):
         self.forward_run_button.setEnabled(False)
         self.lcd.setReadOnly(True)
-        self.backward_run_button.setText('Pause propagation')
+        self.backward_run_button.setText(self.PAUSE_TEXT)
         self.propagate_forward_selected_button.setEnabled(False)
+        self.progressbar.setVisible(True)
 
     def pause_propagation(self):
         self.forward_run_button.setEnabled(True)
@@ -987,8 +1144,9 @@ class GUI(QWidget):
         self.clear_all_mem_button.setEnabled(True)
         self.clear_non_perm_mem_button.setEnabled(True)
         self.lcd.setReadOnly(False)
-        self.forward_run_button.setText('Propagate forward')
-        self.backward_run_button.setText('propagate backward')
+        self.forward_run_button.setText(self.FORWARD_TEXT)
+        self.backward_run_button.setText(self.BACKWARD_TEXT)
+        self.progressbar.setVisible(False)
         self.tl_slider.setEnabled(True)
         self.propagate_forward_selected_button.setEnabled(True)
 
@@ -1005,7 +1163,7 @@ class GUI(QWidget):
         if self.conn_combo.view().isVisible():
             return
 
-        btn_name = "Esquerdo" if event.button() == Qt.MouseButton.LeftButton else "Direito" if event.button() == Qt.MouseButton.RightButton else "Outro"
+        btn_name = "Left" if event.button() == Qt.MouseButton.LeftButton else "Right" if event.button() == Qt.MouseButton.RightButton else "Other"
         #self.text(f"--- DEBUG: Clique {btn_name} detectado em ({event.position().x():.1f}, {event.position().y():.1f}) ---")
 
         if self.is_pos_out_of_bound(event.position().x(), event.position().y()):
@@ -1172,10 +1330,10 @@ class GUI(QWidget):
     def on_play_video(self):
         if self.timer.isActive():
             self.timer.stop()
-            self.play_button.setText('Play video')
+            self.play_button.setText('▶')
         else:
             self.timer.start(1000 // 30)
-            self.play_button.setText('Stop video')
+            self.play_button.setText('■')
 
     def open_file(self, prompt):
         options = QFileDialog.Options()
@@ -1191,6 +1349,12 @@ class GUI(QWidget):
         rgb = f'rgb({r},{g},{b})'
         self.object_color.setStyleSheet('QLabel {background: ' + rgb + ';}')
         self.object_color.setText(f'{object_id}')
+        swatch = 'QLabel {background: ' + rgb + '; border-radius: 3px;}'
+        self.active_swatch.setStyleSheet(swatch)
+        self.brush_obj_swatch.setStyleSheet(swatch)
+        self.active_title.setText(f'Object {object_id}')
+        self.propagate_forward_selected_button.setIcon(swatch_icon((r, g, b)))
+        self.refresh_object_list()
 
     def progressbar_update(self, progress: float):
         self.progressbar.setValue(int(progress * 100))
