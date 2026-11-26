@@ -12,13 +12,14 @@ from PySide6.QtWidgets import (QWidget, QComboBox, QCheckBox, QHBoxLayout, QLabe
                                QToolButton, QMessageBox, QWidgetAction)
 from PySide6.QtGui import (QKeySequence, QShortcut, QTextCursor, QImage, QPixmap, QIcon, QAction, QActionGroup,
                             QRegularExpressionValidator, QPainter, QPen, QColor, QFontDatabase)
-from PySide6.QtCore import Qt, QTimer, QRect, QPoint, QPointF, QSize, QRegularExpression
+from PySide6.QtCore import Qt, QTimer, QRect, QRectF, QPoint, QPointF, QSize, QRegularExpression
 
 from cutie.utils.palette import davis_palette_np
 from gui.gui_utils import *
 from gui.canvas_geometry import brush_screen_radius, click_markers, fit_ratio
 from gui.object_list import build_entries
 from gui.object_panel import ObjectPanel, swatch_icon
+from gui.screenshot import native_marker_scale, screenshot_paths
 from gui.settings_dialog import SettingsDialog
 from gui.theme import TOKENS, load_theme, save_theme, stylesheet
 
@@ -124,17 +125,7 @@ class OverlayCanvas(QLabel):
         if not hasattr(gui, 'image_size'):
             return
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if ctrl.app_mode == 'annotation':
-            has_clicks = ctrl.object_clicks.get(ctrl.curr_object, {}).get(ctrl.curr_ti)
-            has_mask = (bool(has_clicks) and ctrl.curr_mask is not None
-                        and bool((ctrl.curr_mask == ctrl.curr_object).any()))
-            pos, neg = click_markers(ctrl.object_clicks, ctrl.curr_object, ctrl.curr_ti,
-                                     gui.reset_click_frames, has_mask)
-            for points, color, positive in ((pos, TOKENS['dark']['pos'], True),
-                                             (neg, TOKENS['dark']['neg'], False)):
-                for x, y in points:
-                    self._draw_marker(painter, QPointF(*gui.image_pos_to_pixel_pos(x, y)),
-                                      QColor(color), positive)
+        self.paint_markers(painter, lambda x, y: QPointF(*gui.image_pos_to_pixel_pos(x, y)))
 
         cursor = gui.cursor_pos
         if cursor is None:
@@ -147,16 +138,32 @@ class OverlayCanvas(QLabel):
         elif ctrl.app_mode == 'connection' and gui.hover_obj is not None:
             self._draw_hover_label(painter, cursor, gui.hover_obj)
 
-    def _draw_marker(self, painter, center, color, positive):
-        r = self.MARKER_DIAMETER / 2
+    def paint_markers(self, painter, to_point, scale: float = 1.0):
+        """Click markers of the active object/frame (annotation mode only); `to_point` maps image
+        coordinates to the painter's coordinates and `scale` enlarges the discs."""
+        ctrl = self.controller
+        if ctrl.app_mode != 'annotation':
+            return
+        has_clicks = ctrl.object_clicks.get(ctrl.curr_object, {}).get(ctrl.curr_ti)
+        has_mask = (bool(has_clicks) and ctrl.curr_mask is not None
+                    and bool((ctrl.curr_mask == ctrl.curr_object).any()))
+        pos, neg = click_markers(ctrl.object_clicks, ctrl.curr_object, ctrl.curr_ti,
+                                 ctrl.gui.reset_click_frames, has_mask)
+        for points, color, positive in ((pos, TOKENS['dark']['pos'], True),
+                                         (neg, TOKENS['dark']['neg'], False)):
+            for x, y in points:
+                self._draw_marker(painter, to_point(x, y), QColor(color), positive, scale)
+
+    def _draw_marker(self, painter, center, color, positive, scale=1.0):
+        r = self.MARKER_DIAMETER / 2 * scale
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(0, 0, 0, 70))  # soft shadow
-        painter.drawEllipse(center + QPointF(0, 1.5), r + 0.5, r + 0.5)
-        painter.setPen(QPen(QColor(255, 255, 255), 2))
+        painter.drawEllipse(center + QPointF(0, 1.5 * scale), r + 0.5 * scale, r + 0.5 * scale)
+        painter.setPen(QPen(QColor(255, 255, 255), 2 * scale))
         painter.setBrush(color)
         painter.drawEllipse(center, r, r)
-        half = self.MARKER_ARM / 2
-        glyph = QPen(QColor(255, 255, 255), 2)
+        half = self.MARKER_ARM / 2 * scale
+        glyph = QPen(QColor(255, 255, 255), 2 * scale)
         glyph.setCapStyle(Qt.PenCapStyle.RoundCap)
         painter.setPen(glyph)
         painter.drawLine(center + QPointF(-half, 0), center + QPointF(half, 0))
@@ -204,6 +211,21 @@ class OverlayCanvas(QLabel):
         # Passa o evento para o pai (GUI) para lidar com a lógica normal
         super().mouseMoveEvent(event)
 
+def _camera_icon(size: int = 18) -> QIcon:
+    """Small camera glyph drawn in a neutral grey that reads on both themes."""
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(QPen(QColor('#8b919e'), 1.6))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawRoundedRect(QRectF(1.5, 4.5, size - 3, size - 7), 2.5, 2.5)
+    painter.drawRect(QRectF(size * 0.35, 2, size * 0.3, 2.5))
+    painter.drawEllipse(QPointF(size / 2, size / 2 + 1.5), size * 0.2, size * 0.2)
+    painter.end()
+    return QIcon(pixmap)
+
+
 class GUI(QWidget):
     FORWARD_TEXT = 'Forward ▶'
     BACKWARD_TEXT = '◀ Backward'
@@ -228,7 +250,7 @@ class GUI(QWidget):
         self.T = controller.T
 
         # set up the window
-        self.setWindowTitle(f'Cutie demo: {cfg["workspace"]}')
+        self.setWindowTitle('Annotation Tool')
         self.setGeometry(100, 100, self.w + 200, self.h + 200)
         self.setWindowIcon(QIcon('docs/icon.png'))
 
@@ -674,12 +696,20 @@ class GUI(QWidget):
         self.theme_button.setToolTip("Toggle light/dark theme")
         self.theme_button.setFixedWidth(36)
         self.theme_button.clicked.connect(self.toggle_theme)
+        self.screenshot_button = QPushButton()
+        self.screenshot_button.setIcon(_camera_icon())
+        self.screenshot_button.setToolTip(
+            "Save screenshots: full-resolution canvas, inspector and window "
+            "(2×) to <workspace>/screenshots")
+        self.screenshot_button.setFixedWidth(36)
+        self.screenshot_button.clicked.connect(self.save_screenshots)
 
         topbar = QHBoxLayout()
         topbar.addWidget(self.mode_segmented)
         topbar.addSpacing(12)
         topbar.addWidget(self.mode_hint)
         topbar.addStretch(1)
+        topbar.addWidget(self.screenshot_button)
         topbar.addWidget(self.theme_button)
 
         # --- left vertical toolbar
@@ -941,6 +971,42 @@ class GUI(QWidget):
                                   else self._memory_gauges_slot)
         self.memory_monitor.setVisible(visible)
 
+    def save_screenshots(self):
+        ctrl = self.controller
+        folder = Path(self.cfg['workspace']) / 'screenshots'
+        folder.mkdir(parents=True, exist_ok=True)
+        paths = screenshot_paths(folder, ctrl.curr_ti, ctrl.curr_object, ctrl.app_mode)
+        images = {'canvas': self._native_canvas_image(),
+                  'inspector': self._render_hidpi(self.object_panel),
+                  'window': self._render_hidpi(self)}
+        failed = [part for part, image in images.items() if not image.save(str(paths[part]))]
+        message = (f"Could not save {', '.join(failed)} screenshot(s) to {folder}" if failed else
+                   f"Saved {paths['canvas'].stem.removesuffix('_canvas')}_* to {folder}")
+        self.text(message)
+        QToolTip.showText(self.screenshot_button.mapToGlobal(QPoint(0, 40)), message,
+                          self.screenshot_button)
+
+    def _native_canvas_image(self) -> QImage:
+        """The displayed frame (masks or Spotlight) at full resolution, with click markers."""
+        arr = np.ascontiguousarray(self._canvas_array)
+        height, width = arr.shape[:2]
+        image = QImage(arr.data, width, height, 3 * width, QImage.Format.Format_RGB888).copy()
+        ratio = fit_ratio(width, height, self.main_canvas_size.width(),
+                          self.main_canvas_size.height())
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self.main_canvas.paint_markers(painter, QPointF, native_marker_scale(ratio))
+        painter.end()
+        return image
+
+    @staticmethod
+    def _render_hidpi(widget, scale: int = 2) -> QPixmap:
+        pixmap = QPixmap(widget.size() * scale)
+        pixmap.setDevicePixelRatio(scale)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        widget.render(pixmap)
+        return pixmap
+
     def _show_tips(self):
         if not hasattr(self, '_tips_dialog'):
             self._tips_dialog = QDialog(self)
@@ -1196,6 +1262,7 @@ class GUI(QWidget):
 
         self.main_canvas_size = self.main_canvas.size()
         self.image_size = qImg.size()
+        self._canvas_array = image  # what is on screen, at full resolution (for screenshots)
 
     def update_slider(self, value):
         self.lcd.blockSignals(True)
