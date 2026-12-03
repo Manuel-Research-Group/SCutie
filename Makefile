@@ -1,8 +1,9 @@
 SHELL := /bin/bash
 COLMAP_RECON_DIR = /home/newton/forks/Colmap/workspaces
 WORKSPACES_ROOT = workspaces
+RECON_DATA_ROOT = data/reconstructions
 
-.PHONY: publish-workspace-to-colmap clone-workspace start
+.PHONY: publish-workspace-to-colmap clone-workspace start link-images check-workspaces
 
 publish-workspace-to-colmap:
 	@# 1. Validação de Argumentos
@@ -46,7 +47,17 @@ publish-workspace-to-colmap:
 	@echo "   📂 Origem: $(SOURCE_DIR)"
 	@echo "   📂 Destino: $(TARGET_DIR)"
 	@mkdir -p "$(COLMAP_RECON_DIR)"
-	@cp -r "$(SOURCE_DIR)" "$(TARGET_DIR)"
+	@# -L: resolve os links (ex.: images -> data/reconstructions/<base>/images) e copia
+	@# o conteúdo real; o link relativo ficaria quebrado dentro do repositório do Colmap.
+	@cp -rL "$(SOURCE_DIR)" "$(TARGET_DIR)"
+	@# Proveniência: registra de qual workspace do SCutie veio. Outras etapas podem
+	@# acrescentar chaves a este mesmo arquivo depois (ver README).
+	@printf '{\n    "scutie": "%s"\n}\n' "$(path)" > "$(TARGET_DIR)/origin.json"
+	@echo "   🧾 Origem registrada em $(TARGET_DIR)/origin.json"
+	@# Referencial de gravidade: só no workspace publicado (a cópia do SCutie não muda).
+	@# Preserva as demais chaves (escala etc.); o Colmap lê "scene_frame" em src/config.py.
+	@python3 -c "import json,sys; p=sys.argv[1]; d=json.load(open(p)); d['scene_frame']='gravity'; json.dump(d, open(p,'w'), indent=4); open(p,'a').write('\n')" "$(TARGET_DIR)/workspace_config.json"
+	@echo "   🧭 scene_frame = gravity em $(TARGET_DIR)/workspace_config.json"
 	@echo "✅ Sucesso! Dados copiados para reconstructions."
 
 clone-workspace:
@@ -82,8 +93,54 @@ clone-workspace:
 	@echo "🔄 Clonando workspace..."
 	@echo "   📂 Origem:  $(SOURCE_DIR)"
 	@echo "   📂 Destino: $(TARGET_DIR)"
+	@# cp -r copia links como links: images continua apontando para data/reconstructions.
 	@cp -r "$(SOURCE_DIR)" "$(TARGET_DIR)"
 	@echo "✅ Sucesso! Workspace clonado perfeitamente."
+
+link-images:
+	@# 1. Validação de Argumentos
+	@if [ -z "$(src)" ] || [ -z "$(dest)" ]; then \
+		echo "⚠️  Uso incorreto."; \
+		echo "   Execute: make link-images src=base_dataset dest=nome_do_workspace"; \
+		echo "   Ex.:     make link-images src=iph_solo_superior_ds15 dest=iph_solo_superior_ds15_v11"; \
+		exit 1; \
+	fi
+
+	$(eval SOURCE_DIR := $(RECON_DATA_ROOT)/$(src)/images)
+	$(eval TARGET_DIR := $(WORKSPACES_ROOT)/$(dest))
+
+	@# 2. Verificação: a base canônica existe e é real (não é link)?
+	@if [ ! -d "$(SOURCE_DIR)" ] || [ -L "$(SOURCE_DIR)" ]; then \
+		echo "❌ ERRO: Imagens canônicas não encontradas (ou são um link):"; \
+		echo "   -> $(SOURCE_DIR)"; \
+		exit 1; \
+	fi
+
+	@# 3. Verificação: o destino já tem images (real ou link)?
+	@if [ -e "$(TARGET_DIR)/images" ] || [ -L "$(TARGET_DIR)/images" ]; then \
+		echo "❌ ERRO: O workspace já possui 'images':"; \
+		echo "   -> $(TARGET_DIR)/images"; \
+		echo "   Remova manualmente antes de re-linkar."; \
+		exit 1; \
+	fi
+
+	@# 4. Criação do link relativo (cria a pasta do workspace se ainda não existir)
+	@mkdir -p "$(TARGET_DIR)"
+	@ln -s "../../$(SOURCE_DIR)" "$(TARGET_DIR)/images"
+	@echo "✅ $(TARGET_DIR)/images -> ../../$(SOURCE_DIR) ($$(ls "$(TARGET_DIR)/images/" | wc -l) imagens)"
+
+check-workspaces:
+	@# Lista o tipo de 'images' de cada workspace e acusa links quebrados.
+	@status=0; \
+	for w in $(WORKSPACES_ROOT)/*/; do \
+		w=$${w%/}; \
+		if [ -L "$$w/images" ]; then \
+			if [ -d "$$w/images" ]; then echo "🔗 $$w/images -> $$(readlink "$$w/images")"; \
+			else echo "❌ QUEBRADO: $$w/images -> $$(readlink "$$w/images")"; status=1; fi; \
+		elif [ -d "$$w/images" ]; then echo "📁 $$w/images (cópia física)"; \
+		else echo "⚠️  $$w sem images"; fi; \
+	done; \
+	exit $$status
 
 start:
 	@# 1. Validação de Argumentos

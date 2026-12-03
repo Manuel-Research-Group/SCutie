@@ -145,4 +145,93 @@ If you are running this on a remote server, X11 forwarding is possible. Start by
 
 ----
 
+## Workspaces e imagens compartilhadas (fork local)
+
+Desde nov/2026, as imagens de cada cena ficam guardadas **uma única vez**, e os workspaces
+apontam para elas por link simbólico, no mesmo esquema do `forks/Colmap`
+(`data/reconstructions/` + `workspaces/`):
+
+```
+SCutie/
+├── data/reconstructions/
+│   ├── iph_solo_superior_ds15/images/   # 4207 imagens (cópia real, canônica)
+│   └── iph_solo_inferior_ds15/images/   # 1270 imagens (cópia real, canônica)
+│
+└── workspaces/
+    ├── iph_solo_superior_ds15_v10/
+    │   ├── images -> ../../data/reconstructions/iph_solo_superior_ds15/images
+    │   ├── masks/  soft_masks/  visualization/  *.json   # próprios de cada versão
+    └── ...
+```
+
+Só `images/` é compartilhada. `masks/`, `soft_masks/`, `visualization/` e os `*.json` são
+próprios de cada versão e continuam sendo pastas reais.
+
+### Criar um workspace novo (passo extra obrigatório)
+
+1. **Antes de abrir o SCutie**, ligue as imagens da cena ao workspace novo:
+
+   ```bash
+   make link-images src=iph_solo_superior_ds15 dest=iph_solo_superior_ds15_v11
+   ```
+
+   Isso cria `workspaces/<dest>/` (se ainda não existir) e o link relativo
+   `images -> ../../data/reconstructions/<src>/images`.
+
+2. Só então abra:
+
+   ```bash
+   make start workspace=iph_solo_superior_ds15_v11
+   ```
+
+> ⚠️ Se o SCutie for aberto num workspace **sem** `images/`, ele extrai o vídeo (ou copia as
+> imagens) e cria de novo uma cópia física de ~0,3–1,1 GB. Se isso acontecer por engano,
+> apague a pasta `images/` criada e rode o `make link-images`.
+
+Para derivar uma versão nova de uma existente, use `make clone-workspace src=... dest=...`:
+ele usa `cp -r`, que copia o link como link, então o clone continua apontando para as
+imagens canônicas. **Não** clone com `cp -rL` nem pelo gerenciador de arquivos, que
+duplicam as imagens.
+
+Uma cena nova (outro vídeo) precisa primeiro da sua pasta canônica:
+`data/reconstructions/<base>/images/` com os quadros extraídos uma única vez.
+
+### Conferir os links
+
+```bash
+make check-workspaces
+```
+
+Lista cada workspace como 🔗 (link), 📁 (cópia física) ou ❌ (link quebrado; sai com erro).
+
+### Publicar no Colmap
+
+```bash
 make publish-workspace-to-colmap path=iph_solo_superior_ds15 name=iph_solo_superior_ds15_v
+```
+
+O publish usa `cp -rL`: resolve o link e copia as imagens de verdade para
+`forks/Colmap/workspaces/<name>/`, porque o link relativo não existiria do lado do Colmap.
+
+Ele também grava `forks/Colmap/workspaces/<name>/origin.json`, com o workspace do SCutie
+de onde a publicação saiu:
+
+```json
+{
+    "scutie": "iph_solo_superior_ds15_v10"
+}
+```
+
+A ideia é empilhar proveniência nesse arquivo: etapas seguintes podem acrescentar as suas
+chaves sem apagar as anteriores. Workspaces publicados antes de nov/2026 não têm esse arquivo.
+
+Por fim, o publish acrescenta `"scene_frame": "gravity"` ao `workspace_config.json` **do
+workspace publicado** (o do SCutie não muda; as outras chaves, como a escala, são mantidas).
+Assim o Colmap gera a cena no referencial de gravidade, o padrão desde nov/2026. Para o
+referencial antigo, apague essa chave no workspace do Colmap antes de rodar o pipeline.
+
+Depois do publish, ainda no Colmap, ligue a reconstrução (`sparse`/`dense`):
+
+```bash
+cd ../Colmap && make clone-recon-data src=iph_solo_superior_ds15 dest=<name>
+```

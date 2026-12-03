@@ -148,3 +148,7 @@ docs/superpowers
 /*.jpg
 anotacoes.txt
 videos/
+
+# imagens canônicas compartilhadas pelos workspaces (ver README)
+data/reconstructions/
+.superpowers/
