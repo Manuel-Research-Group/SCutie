@@ -4,6 +4,7 @@ import os
 from typing import Iterable, Optional
 
 MANUAL_SOURCES = ('click', 'brush', 'bbox', 'polyline')
+MANUAL_OPS = ('click', 'brush', 'erase', 'bbox', 'polyline', 'exclusion_polygon')
 _CLICK_OPS = {'click': 'click', 'bbox_drawn': 'bbox', 'polyline_applied': 'polyline',
               'exclusion_polygon_applied': 'exclusion_polygon'}
 
@@ -20,6 +21,7 @@ class ProvenanceTracker:
         self._entries: dict = {}
         self._removed: dict = {}  # obj -> stack of {frame: entry copy or None}
         self._dirty = False
+        self.skipped_lines = 0  # malformed envelopes ignored by from_events
 
     # ---- queries ----
     def state(self, frame: int, obj: int) -> Optional[dict]:
@@ -40,7 +42,8 @@ class ProvenanceTracker:
         entry = self._entries.get((frame, obj))
         if entry is None:
             return False
-        return entry['edited_after_propagation'] or entry['source'] in MANUAL_SOURCES
+        return (entry['edited_after_propagation'] or entry['source'] in MANUAL_SOURCES
+                or any(op in MANUAL_OPS for op in entry['ops']))
 
     def unknown(self, frame: int, objs: list) -> list:
         return [o for o in objs if (frame, o) not in self._entries]
@@ -158,15 +161,24 @@ class ProvenanceTracker:
         self._dirty = False
 
     @classmethod
-    def from_events(cls, lines: Iterable[str]) -> 'ProvenanceTracker':
-        tracker = cls(None)
+    def from_events(cls, lines: Iterable[str], path: Optional[str] = None) -> 'ProvenanceTracker':
+        """Rebuild state by replaying ``events.jsonl`` lines (the source of truth).
+
+        This is the startup path: pass the provenance.json ``path`` so later events continue from
+        the replayed state and the first ``save()`` writes the full set. Malformed lines (truncated
+        tail, non-dict, missing keys) are skipped and counted in ``skipped_lines``.
+        """
+        tracker = cls(path)
         for line in lines:
             line = line.strip()
             if not line:
                 continue
             try:
                 envelope = json.loads(line)
-            except ValueError:
-                continue  # truncated tail
-            tracker(envelope)
+                if not isinstance(envelope, dict) or not isinstance(envelope.get('event'), str):
+                    raise ValueError('not an envelope')
+                tracker(envelope)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                tracker.skipped_lines += 1
+        tracker._dirty = bool(tracker._entries)
         return tracker

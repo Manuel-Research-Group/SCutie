@@ -159,3 +159,42 @@ def test_path_none_never_writes(tmp_path, monkeypatch):
     tr(env('click', obj=1, frame=0))
     tr.save()
     assert os.listdir(tmp_path) == []
+
+
+def test_restart_rebuilds_state_and_saves_full_set(tmp_path):
+    p = str(tmp_path / 'provenance.json')
+    first = [env('propagation_frame', run_id='r', frame=1, objects={'1': {'area_after': 3}}),
+             env('click', obj=2, frame=0),
+             env('object_removed', obj=1, frames=[1], cancelled_at=None)]
+    lines = [json.dumps(e) + '\n' for e in first]
+    tr = ProvenanceTracker.from_events(lines, p)
+    assert tr.classify_click(0, 2, True) == 'refinement'
+    tr(env('undo', result='restored', obj=1))
+    assert tr.state(1, 1)['source'] == 'propagated'
+    tr(env('click', obj=3, frame=5))
+    tr.save()
+    assert set(json.load(open(p))['entries']) == {'1:1', '0:2', '5:3'}
+
+
+def test_manual_edit_after_other_origin_counts():
+    tr = ProvenanceTracker(None)
+    tr(env('mask_first_seen', frame=0, objs=[1]))
+    assert not tr.is_manually_edited(0, 1)
+    tr(env('click', obj=1, frame=0))
+    assert tr.is_manually_edited(0, 1)
+    tr(env('mask_imported', frames=[1], objs=[1]))
+    assert not tr.is_manually_edited(1, 1)
+    tr(env('brush_stroke', obj=1, frame=1, effective_erase=False, taken_from={}))
+    assert tr.is_manually_edited(1, 1)
+    tr(env('mask_first_seen', frame=2, objs=[1]))
+    tr(env('deprecated_feature_used', frame=2, obj=1))
+    assert not tr.is_manually_edited(2, 1)
+
+
+def test_from_events_skips_malformed_and_counts():
+    good = json.dumps(env('click', obj=1, frame=0))
+    lines = ['[1, 2]\n', '{"data": {}}\n', json.dumps(env('propagation_frame', frame=1)) + '\n',
+             'not json\n', good + '\n', '\n', '{"event": "click", "data": null}\n']
+    tr = ProvenanceTracker.from_events(lines)
+    assert tr.skipped_lines == 5
+    assert tr.state(0, 1)['source'] == 'click'
