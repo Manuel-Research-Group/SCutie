@@ -73,3 +73,15 @@ def test_log_continuity_gap(tmp_path):
 def test_git_info_outside_repo(tmp_path):
     info = session.git_info(str(tmp_path))
     assert info['commit'] is None
+
+
+def test_glob_metacharacters_in_workspace_path(tmp_path):
+    ws = tmp_path / 'ws[1]*?'
+    (ws / 'masks').mkdir(parents=True)
+    (ws / 'masks' / '00000.png').write_bytes(b'x')
+    assert session.should_activate(str(ws)) == (False, 'existing_data')
+    log = ws / 'events.jsonl'
+    log.write_text('')
+    os.utime(log, (1000, 1000))
+    os.utime(ws / 'masks' / '00000.png', (2000, 2000))
+    assert session.log_continuity(str(log), str(ws / 'masks')) == 'gap'

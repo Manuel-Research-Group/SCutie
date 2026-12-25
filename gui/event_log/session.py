@@ -1,13 +1,21 @@
 """Session identity and activation rule for the event log (stdlib only)."""
-import glob
 import hashlib
 import os
 import subprocess
 import uuid
 
 
+def _mask_pngs(mask_dir: str) -> list:
+    """Literal listing of *.png (no glob, so [ * ? in paths are safe)."""
+    try:
+        with os.scandir(mask_dir) as it:
+            return [e.path for e in it if e.name.endswith('.png')]
+    except OSError:
+        return []
+
+
 def _has_masks(workspace: str) -> bool:
-    return bool(glob.glob(os.path.join(workspace, 'masks', '*.png')))
+    return bool(_mask_pngs(os.path.join(workspace, 'masks')))
 
 
 def should_activate(workspace: str) -> tuple:
@@ -44,7 +52,7 @@ def log_continuity(events_path: str, mask_dir: str) -> str:
     if not os.path.isfile(events_path):
         return 'new'
     log_mtime = os.path.getmtime(events_path)
-    for p in glob.glob(os.path.join(mask_dir, '*.png')):
+    for p in _mask_pngs(mask_dir):
         if os.path.getmtime(p) > log_mtime:
             return 'gap'
     return 'continued'
