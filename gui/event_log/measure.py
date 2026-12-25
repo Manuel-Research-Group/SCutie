@@ -64,17 +64,26 @@ def iou(a: np.ndarray, b: np.ndarray):
 
 
 def object_changes(before, after: np.ndarray, objs: list) -> dict:
-    """{obj: {area_before, area_after, iou}}; before=None -> no baseline."""
-    after_areas = areas(after)
-    before_areas = areas(before) if before is not None else None
+    """{obj: {area_before, area_after, iou}}; before=None -> no baseline.
+
+    Single pass: one joint (before, after) histogram gives areas and
+    intersections for every id at once.
+    """
+    if before is None:
+        after_areas = np.bincount(after.ravel(), minlength=256)
+        return {int(o): {'area_before': None,
+                         'area_after': int(after_areas[int(o)]), 'iou': None}
+                for o in objs}
+    joint = (before.astype(np.uint16) << 8) | after.astype(np.uint16)
+    h = np.bincount(joint.ravel(), minlength=65536).reshape(256, 256)
+    area_b = h.sum(axis=1)
+    area_a = h.sum(axis=0)
     out = {}
     for o in objs:
         o = int(o)
-        if before is None:
-            out[o] = {'area_before': None, 'area_after': after_areas.get(o, 0),
-                      'iou': None}
-        else:
-            out[o] = {'area_before': before_areas.get(o, 0),
-                      'area_after': after_areas.get(o, 0),
-                      'iou': iou(before == o, after == o)}
+        inter = int(h[o, o])
+        ab, aa = int(area_b[o]), int(area_a[o])
+        union = ab + aa - inter
+        out[o] = {'area_before': ab, 'area_after': aa,
+                  'iou': inter / union if union else None}
     return out

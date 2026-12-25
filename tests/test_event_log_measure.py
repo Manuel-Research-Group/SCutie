@@ -78,3 +78,26 @@ print(json.dumps([r, r0]))
     assert r['2'] == {'area_before': 1, 'area_after': 2, 'iou': 0.5}
     assert r['3'] == {'area_before': 0, 'area_after': 0, 'iou': None}
     assert r0['1'] == {'area_before': None, 'area_after': 1, 'iou': None}
+
+
+def test_object_changes_matches_reference_and_is_pure():
+    out = run_real(PRE + '''
+rng = np.random.default_rng(0)
+before = rng.integers(0, 5, (40, 50)).astype(np.uint8)
+after = rng.integers(0, 5, (40, 50)).astype(np.uint8)
+b0, a0 = before.copy(), after.copy()
+objs = [1, 2, 3, 4, 7]
+got = measure.object_changes(before, after, objs)
+ref = {}
+for o in objs:
+    x, y = before == o, after == o
+    u = int((x | y).sum())
+    ref[o] = {'area_before': int(x.sum()), 'area_after': int(y.sum()),
+              'iou': (int((x & y).sum()) / u) if u else None}
+assert got == ref, (got, ref)
+assert np.array_equal(before, b0) and np.array_equal(after, a0)
+assert all(type(v['area_before']) is int for v in got.values())
+print(json.dumps(got))
+''')
+    assert out['7'] == {'area_before': 0, 'area_after': 0, 'iou': None}
+    assert out['1']['area_before'] > 0
