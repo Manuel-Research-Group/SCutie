@@ -1,0 +1,172 @@
+import copy
+import json
+import os
+from typing import Iterable, Optional
+
+MANUAL_SOURCES = ('click', 'brush', 'bbox', 'polyline')
+_CLICK_OPS = {'click': 'click', 'bbox_drawn': 'bbox', 'polyline_applied': 'polyline',
+              'exclusion_polygon_applied': 'exclusion_polygon'}
+
+
+class ProvenanceTracker:
+    """Materialised per-(frame, obj) view of how each mask came to be.
+
+    Fed with bus envelopes (reads only ``event`` and ``data``). ``events.jsonl`` stays the source of
+    truth; ``provenance.json`` can be rebuilt with ``from_events``.
+    """
+
+    def __init__(self, path: Optional[str]):
+        self.path = path
+        self._entries: dict = {}
+        self._removed: dict = {}  # obj -> stack of {frame: entry copy or None}
+        self._dirty = False
+
+    # ---- queries ----
+    def state(self, frame: int, obj: int) -> Optional[dict]:
+        return self._entries.get((frame, obj))
+
+    def classify_click(self, frame: int, obj: int, had_mask: bool) -> str:
+        if not had_mask:
+            return 'first_annotation'
+        entry = self._entries.get((frame, obj))
+        source = entry['source'] if entry else None
+        if source == 'propagated':
+            return 'correction_of_propagated'
+        if source in MANUAL_SOURCES:
+            return 'refinement'
+        return 'other'
+
+    def is_manually_edited(self, frame: int, obj: int) -> bool:
+        entry = self._entries.get((frame, obj))
+        if entry is None:
+            return False
+        return entry['edited_after_propagation'] or entry['source'] in MANUAL_SOURCES
+
+    def unknown(self, frame: int, objs: list) -> list:
+        return [o for o in objs if (frame, o) not in self._entries]
+
+    # ---- event handling ----
+    def __call__(self, envelope: dict) -> None:
+        handler = getattr(self, '_on_' + envelope['event'], None)
+        if handler is not None:
+            handler(envelope.get('data') or {})
+
+    def _set(self, frame, obj, source, run_id=None):
+        self._entries[(int(frame), int(obj))] = {
+            'source': source, 'run_id': run_id, 'edited_after_propagation': False, 'ops': []}
+        self._dirty = True
+
+    def _edit(self, frame, obj, op, source=None):
+        key = (int(frame), int(obj))
+        entry = self._entries.get(key)
+        if entry is None or entry['source'] == 'cleared':
+            self._set(frame, obj, source or op)
+            entry = self._entries[key]
+            if (source or op) != op or op not in MANUAL_SOURCES:
+                entry['ops'].append(op)
+            return
+        if entry['source'] == 'propagated':
+            entry['edited_after_propagation'] = True
+        entry['ops'].append(op)
+        self._dirty = True
+
+    def _on_propagation_frame(self, d):
+        for obj, info in d['objects'].items():
+            if info['area_after'] > 0:
+                self._set(d['frame'], obj, 'propagated', d['run_id'])
+
+    def _on_click(self, d):
+        self._edit(d['frame'], d['obj'], 'click')
+
+    def _on_bbox_drawn(self, d):
+        pass  # the resulting click carries via='bbox_center'
+
+    def _on_brush_stroke(self, d):
+        if d.get('effective_erase'):
+            self._edit(d['frame'], d['obj'], 'erase', source='brush')
+        else:
+            self._edit(d['frame'], d['obj'], 'brush')
+        for other in (d.get('taken_from') or {}):
+            entry = self._entries.get((int(d['frame']), int(other)))
+            if entry is not None:
+                entry['ops'].append('taken_by_brush')
+                self._dirty = True
+
+    def _on_polyline_applied(self, d):
+        self._edit(d['frame'], d['obj'], 'polyline')
+
+    def _on_exclusion_polygon_applied(self, d):
+        self._edit(d['frame'], d['obj'], 'exclusion_polygon')
+
+    def _on_frame_cleared(self, d):
+        for obj in d['px_by_obj']:
+            self._set(d['frame'], obj, 'cleared')
+
+    def _on_object_frame_cleared(self, d):
+        self._set(d['frame'], d['obj'], 'cleared')
+
+    def _on_object_removed(self, d):
+        if d.get('cancelled_at') is not None:
+            return
+        obj = int(d['obj'])
+        snapshot = {int(f): copy.deepcopy(self._entries.get((int(f), obj))) for f in d['frames']}
+        self._removed.setdefault(obj, []).append(snapshot)
+        for f in snapshot:
+            self._set(f, obj, 'cleared')
+
+    def _on_undo(self, d):
+        if d.get('result') != 'restored' or d.get('obj') is None:
+            return
+        stack = self._removed.get(int(d['obj']))
+        if not stack:
+            return
+        for f, entry in stack.pop().items():
+            if entry is None:
+                self._entries.pop((f, int(d['obj'])), None)
+            else:
+                self._entries[(f, int(d['obj']))] = entry
+        self._dirty = True
+
+    def _on_mask_first_seen(self, d):
+        for obj in d['objs']:
+            if (int(d['frame']), int(obj)) not in self._entries:
+                self._set(d['frame'], obj, 'preexisting')
+
+    def _on_mask_imported(self, d):
+        for f in d['frames']:
+            for obj in d['objs']:
+                self._set(f, obj, 'import')
+
+    def _on_deprecated_feature_used(self, d):
+        if d.get('frame') is None or d.get('obj') is None:
+            return
+        key = (int(d['frame']), int(d['obj']))
+        if key not in self._entries:
+            self._set(*key, 'deprecated')
+        self._entries[key]['ops'].append('deprecated')
+        self._dirty = True
+
+    # ---- persistence ----
+    def save(self) -> None:
+        if self.path is None or not self._dirty:
+            return
+        payload = {'v': 1, 'entries': {f'{f}:{o}': e for (f, o), e in sorted(self._entries.items())}}
+        tmp = self.path + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        os.replace(tmp, self.path)
+        self._dirty = False
+
+    @classmethod
+    def from_events(cls, lines: Iterable[str]) -> 'ProvenanceTracker':
+        tracker = cls(None)
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                envelope = json.loads(line)
+            except ValueError:
+                continue  # truncated tail
+            tracker(envelope)
+        return tracker
