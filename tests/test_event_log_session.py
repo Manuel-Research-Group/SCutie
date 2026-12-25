@@ -1,0 +1,75 @@
+import os
+
+from gui.event_log import models, session
+
+
+def _snapshot(root):
+    return sorted(os.path.join(d, n) for d, ds, fs in os.walk(root) for n in ds + fs)
+
+
+def test_should_activate_new_when_no_masks(tmp_path):
+    assert session.should_activate(str(tmp_path)) == (True, 'new')
+    (tmp_path / 'masks').mkdir()
+    assert session.should_activate(str(tmp_path)) == (True, 'new')
+
+
+def test_should_activate_existing_data(tmp_path):
+    (tmp_path / 'masks').mkdir()
+    (tmp_path / 'masks' / '00000.png').write_bytes(b'x')
+    before = _snapshot(tmp_path)
+    assert session.should_activate(str(tmp_path)) == (False, 'existing_data')
+    assert _snapshot(tmp_path) == before
+
+
+def test_should_activate_continued(tmp_path):
+    (tmp_path / 'masks').mkdir()
+    (tmp_path / 'masks' / '00000.png').write_bytes(b'x')
+    (tmp_path / 'events.jsonl').write_text('')
+    assert session.should_activate(str(tmp_path)) == (True, 'continued')
+
+
+def _ritm(tmp_path, fast):
+    w = tmp_path / 'w.pth'
+    w.write_bytes(b'abc')
+    return models.describe_ritm(str(w), fast, {'a': 1}, 'basic', 'cpu')
+
+
+def test_descriptor_id_changes_with_config(tmp_path):
+    a, b = _ritm(tmp_path, True), _ritm(tmp_path, False)
+    assert a.id != b.id
+    assert a.id == _ritm(tmp_path, True).id
+    assert a.id.startswith('ritm-')
+
+
+def test_describe_cutie_accepts_mapping(tmp_path):
+    w = tmp_path / 'c.pth'
+    w.write_bytes(b'abc')
+    cfg = {'weights': str(w), 'model': {'x': 1}, 'long_term': {'a': 2}, 'amp': True}
+    d = models.describe_cutie(cfg, 'cpu')
+    assert d.role == 'propagator' and d.config['long_term'] == {'a': 2}
+    assert d.to_dict()['id'] == d.id
+
+
+def test_file_sha256_known_value(tmp_path):
+    p = tmp_path / 'f'
+    p.write_bytes(b'abc')
+    assert models.file_sha256(str(p)) == \
+        'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
+
+
+def test_log_continuity_gap(tmp_path):
+    log = tmp_path / 'events.jsonl'
+    assert session.log_continuity(str(log), str(tmp_path)) == 'new'
+    log.write_text('')
+    m = tmp_path / '00000.png'
+    m.write_bytes(b'x')
+    os.utime(log, (1000, 1000))
+    os.utime(m, (2000, 2000))
+    assert session.log_continuity(str(log), str(tmp_path)) == 'gap'
+    os.utime(m, (500, 500))
+    assert session.log_continuity(str(log), str(tmp_path)) == 'continued'
+
+
+def test_git_info_outside_repo(tmp_path):
+    info = session.git_info(str(tmp_path))
+    assert info['commit'] is None
