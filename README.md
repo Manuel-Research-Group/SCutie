@@ -250,8 +250,10 @@ máscaras, `clicks.json` e os demais arquivos saem iguais com ele ligado ou desl
 - **Desligar:** `event_log: False` em `cutie/config/gui_config.yaml`.
 - **Conferir um log:** `python scripts/event_log_check.py workspaces/<nome>`. Imprime as
   contagens por evento, as sessões sem `session_end`, a cauda truncada, as falhas de `seq` e se
-  `provenance.json` bate com o log. Sai com 1 se houver falha de `seq` ou JSON inválido fora da
-  última linha.
+  `provenance.json` bate com o log. Uma linha cortada seguida de `session_start` ou de uma linha
+  offline (sessão que caiu no meio da escrita) vai para `truncated_before_resume` e não conta como
+  erro. Sai com 1 se houver falha de `seq` ou outra linha JSON inválida; com 2 se o workspace não
+  tiver `events.jsonl`.
 - **Paridade ligado × desligado:** no env do GUI, rode
 
   ```bash
@@ -263,3 +265,14 @@ máscaras, `clicks.json` e os demais arquivos saem iguais com ele ligado ou desl
   próprio. Depois compara byte a byte todos os arquivos, menos `events.jsonl` e
   `provenance.json`, e mostra o custo do log. A pasta de origem só é lida. Esperado:
   `off_a vs on: 0 diffs`.
+- **Como ler o log:**
+  - `continuity: gap` no `session_start` significa "possíveis edições fora do log": alguma
+    máscara é mais nova que `events.jsonl` por mais de 30 s (a tolerância cobre gravações
+    assíncronas de máscara e cópias com `cp -r`). O valor bruto fica em `max_mask_minus_log_s`.
+  - `provenance_match: false` é esperado depois de uma sessão anormal (sem `session_end`) até o
+    próximo fechamento limpo ou checkpoint (`provenance.json` é salvo ao abrir um workspace com
+    log, ao fim de cada propagação, ao trocar de quadro e ao fechar).
+  - `latency_ms` (cliques) é tempo de parede do host, sem sincronizar a GPU.
+  - `propagation_started` sem `propagation_ended` correspondente indica que a propagação abortou
+    com exceção.
+  - `derived_from` (spec §5.9) não está implementado; fica para depois.
