@@ -1,4 +1,4 @@
-"""Debounced brush_size_changed emission (audit only; Qt-free so it is testable in-process).
+"""Debounced brush_size_changed emission (Qt-free so it is testable in-process).
 
 Dial/slider changes arrive one per step while dragging; they are coalesced into a single event
 once ``timer`` (a single-shot timer the GUI wires to ``flush``) stays quiet. ``old`` is the size

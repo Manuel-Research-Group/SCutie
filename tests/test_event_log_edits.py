@@ -272,7 +272,7 @@ class _Mask:
 
 class _ClearFake(_Fake):
     _METHODS = _Fake._METHODS + ('on_reset_mask', 'on_reset_object', '_clear_before',
-                                 '_click_before', 'on_apply_exclusion_polygon')
+                                 '_curr_object_snapshot', 'on_apply_exclusion_polygon')
 
     def __init__(self, active=True):
         super().__init__(active)

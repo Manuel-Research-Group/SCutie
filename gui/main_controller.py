@@ -42,7 +42,6 @@ import time
 from PySide6.QtWidgets import QMessageBox
 from PySide6.QtCore import QTimer
 
-# Audit-only event log (never changes tool behavior)
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import Qt
 from gui.event_log import measure
@@ -61,8 +60,9 @@ from gui.event_log.events import (Event, SessionStart, SessionEnd, ModelActivate
 from gui.event_log.brush_size import BrushSizeLog
 from gui.event_log.stroke import StrokeAccumulator
 from gui.event_log.models import ModelDescriptor, describe_cutie
-from gui.event_log.session import (should_activate, new_session_id, git_info, log_continuity,
-                                   max_mask_minus_log_s, count_mask_pngs)
+from gui.event_log.session import (should_activate, new_session_id, git_info, continuity_from,
+                                   max_mask_minus_log_s, count_mask_pngs, EVENTS_FILE,
+                                   PROVENANCE_FILE)
 from gui.event_log.listeners.jsonl_recorder import JsonlRecorder
 from gui.event_log.listeners.provenance import ProvenanceTracker
 
@@ -97,7 +97,7 @@ class MainController():
 
         self.initialized = False
 
-        # audit-only event log: always created, inactive until _init_event_log() starts it
+        # always created, inactive until _init_event_log() starts it
         self.bus = EventBus()
         self.provenance: Optional[ProvenanceTracker] = None
         self._recorder: Optional[JsonlRecorder] = None
@@ -274,7 +274,7 @@ class MainController():
 
         self._init_event_log()
 
-    # ------------------------------------------------------------------ event log (audit only)
+    # ------------------------------------------------------------------ event log
     def _log(self, fn) -> None:
         """Run the audit emission ``fn`` (a no-arg callable) safely.
 
@@ -320,14 +320,16 @@ class MainController():
         self._event_click_session = None
         self._emit(ClickSessionEnd(cause=cause, **session))
 
-    def _click_before(self) -> dict:
+    def _curr_object_snapshot(self) -> dict:
         obj, frame = int(self.curr_object), int(self.curr_ti)
         return {'obj': obj, 'frame': frame,
                 'area_before': int(np.count_nonzero(self.curr_mask == obj))}
 
     def _click_after_model(self, obj: int) -> dict:
         """Measures on the clicker output before the polyline barrier (reads only)."""
-        area = int(np.count_nonzero(torch_prob_to_numpy_mask(self.interacted_prob) == obj))
+        # same reduction as torch_prob_to_numpy_mask (argmax indices -> uint8), counted on the GPU
+        indices = torch.max(self.interacted_prob, dim=0).indices.to(torch.uint8)
+        area = int((indices == obj).sum().item())
         try:
             it = self.interaction
             suppressed = measure.suppressed_other_px(it.obj_mask, it.prev_mask, it.tar_obj)
@@ -347,8 +349,7 @@ class MainController():
         idx = session['n_clicks']
         session['n_clicks'] += 1
         area_before = before['area_before']
-        kind = (self.provenance.classify_click(frame, obj, had_mask=area_before > 0)
-                if self.provenance is not None else 'other')
+        kind = self.provenance.classify_click(frame, obj, had_mask=area_before > 0)
         after_model = after_model or {'area_after_model': None, 'suppressed_other_px': None}
         self._emit(Click(
             obj=obj, frame=frame, x=float(x), y=float(y), positive=bool(positive),
@@ -387,11 +388,13 @@ class MainController():
         self._emit(FrameChanged(from_frame=int(from_frame), to_frame=int(target_ti),
                                 left_dirty=bool(self.curr_frame_dirty),
                                 origin=self._event_frame_origin or 'slider'))
-        if self.provenance is not None:  # checkpoint (save() writes only when dirty)
-            self.provenance.save()
+        self._checkpoint_provenance()
+
+    def _checkpoint_provenance(self) -> None:
+        self.provenance.save()  # writes only when dirty
 
     def _set_frame_via(self, origin: str, value: int, from_frame: Optional[int] = None) -> None:
-        """tl_slider.setValue(value) with the frame_changed origin set around it (log only)."""
+        """tl_slider.setValue(value) with the frame_changed origin set around it."""
         self._event_frame_origin, self._event_frame_from = origin, from_frame
         try:
             self.gui.tl_slider.setValue(value)
@@ -494,23 +497,23 @@ class MainController():
         self._event_pause_requested = True
         self._emit(PropagationPauseRequested(run_id=run['run_id'] if run else None, key=key))
 
-    def _perm_tokens(self) -> Optional[int]:
+    def _tokens_or_none(self, store: str) -> Optional[tuple]:
+        """``_store_tokens`` of ``processor.memory.<store>``; None when it cannot be read."""
         try:
-            return _store_tokens(self.processor.memory.work_mem)[0]
+            return _store_tokens(getattr(self.processor.memory, store))
         except Exception:
             return None
 
+    def _perm_tokens(self) -> Optional[int]:
+        work = self._tokens_or_none('work_mem')
+        return work[0] if work is not None else None
+
     def _memory_tokens(self) -> dict:
-        out = {'perm': None, 'work': None, 'long': None}
-        try:
-            out['perm'], out['work'] = _store_tokens(self.processor.memory.work_mem)
-        except Exception:
-            pass
-        try:
-            out['long'] = _store_tokens(self.processor.memory.long_mem)[1]
-        except Exception:
-            pass
-        return out
+        work = self._tokens_or_none('work_mem')
+        long = self._tokens_or_none('long_mem')
+        return {'perm': work[0] if work is not None else None,
+                'work': work[1] if work is not None else None,
+                'long': long[1] if long is not None else None}
 
     def _propagation_flags(self) -> dict:
         """Same conditions as on_propagate's sensory clear and InferenceCore recreation."""
@@ -551,8 +554,7 @@ class MainController():
         frame = int(self.curr_ti)
         changes = measure.object_changes(before, self.curr_mask, run['objects'])
         overwrote = [o for o, info in changes.items()
-                     if self.provenance is not None and _overwrote(info)
-                     and self.provenance.is_manually_edited(frame, o)]
+                     if _overwrote(info) and self.provenance.is_manually_edited(frame, o)]
         self._emit(PropagationFrame(
             run_id=run['run_id'], frame=frame, idx=int(idx),
             objects={str(o): info for o, info in changes.items()},
@@ -570,8 +572,7 @@ class MainController():
             run_id=run.get('run_id'), end_frame=int(self.curr_ti), n_frames=int(n_frames),
             duration_s=round(time.perf_counter() - t0, 3) if t0 is not None else None,
             reason=reason))
-        if self.provenance is not None:  # checkpoint (save() writes only when dirty)
-            self.provenance.save()
+        self._checkpoint_provenance()
 
     def _memory_params(self) -> dict:
         lt = self.cfg['long_term']
@@ -599,11 +600,11 @@ class MainController():
                     print(f'Event log inactive: {activation}', file=sys.stderr)
                 return
             # everything below up to bus.start() only reads; nothing is written yet
-            events_path = path.join(workspace, 'events.jsonl')
-            provenance_path = path.join(workspace, 'provenance.json')
+            events_path = path.join(workspace, EVENTS_FILE)
+            provenance_path = path.join(workspace, PROVENANCE_FILE)
             mask_dir = self.res_man.mask_dir
-            continuity = log_continuity(events_path, mask_dir)
             mask_offset = max_mask_minus_log_s(events_path, mask_dir)
+            continuity = continuity_from(path.isfile(events_path), mask_offset)
             if activation == 'continued':
                 with open(events_path, encoding='utf-8', errors='replace') as fh:
                     provenance = ProvenanceTracker.from_events(fh, path=provenance_path)
@@ -931,7 +932,7 @@ class MainController():
         if self.curr_mask is None:
             return
 
-        # audit: snapshot the mask before the stroke's first dab; later dabs only append points
+        # snapshot the mask before the stroke's first dab; later dabs only append points
         if self._event_stroke is None:
             self._event_stroke = self._log_capture(
                 lambda: self._open_brush_stroke(x, y, is_eraser))
@@ -1118,7 +1119,7 @@ class MainController():
 
         # 7. Atualizar o Sistema (Cutie e UI)
         if added_count > 0:
-            # audit: ids current_max_id+1 .. next_obj_id-1 are exactly the objects painted above
+            # ids current_max_id+1 .. next_obj_id-1 are exactly the objects painted above
             self._log(lambda: [self._deprecated('yolo', 'init', self.curr_ti, o)
                                for o in range(current_max_id + 1, next_obj_id)])
             self.curr_mask = final_mask
@@ -1219,7 +1220,7 @@ class MainController():
                 self.gui.text("Error getting mask from SAM 2.")
                 
         else:
-            self._event_yolo_edit_pending = True  # log only: the bbox click goes as via='yolo'
+            self._event_yolo_edit_pending = True  # the bbox click goes as via='yolo'
             try:
                 self.on_bbox_complete(x1, y1, x2, y2)
             finally:
@@ -1261,7 +1262,7 @@ class MainController():
         self._log(lambda: self._emit(BboxDrawn(
             x1=float(x1), y1=float(y1), x2=float(x2), y2=float(y2),
             discarded=bool(abs(x2 - x1) < 2 or abs(y2 - y1) < 2))))
-        event_yolo = self._event_yolo_edit_pending  # log only; reset even if the box is discarded
+        event_yolo = self._event_yolo_edit_pending  # reset even if the box is discarded
         self._event_yolo_edit_pending = False
         # Evita caixas muito pequenas (cliques acidentais arrastados)
         if abs(x2 - x1) < 2 or abs(y2 - y1) < 2:
@@ -1549,15 +1550,15 @@ class MainController():
             self.gui.text("Model changed to: SAM 2 (Remote API)")
 
     def hit_number_key(self, number: int, *, origin: str = 'other'):
-        # origin (key | list | dial | pick | auto) is only read by the event log; keyword-only so
-        # no Qt signal argument can land in it
+        # origin (key | list | dial | pick | auto) is keyword-only so no Qt signal argument can
+        # land in it
         number = int(number)
 
         if number == self.curr_object:
             return
 
         old_object = self.curr_object
-        if self._event_stroke is not None:  # audit: a stroke open across the switch ends here
+        if self._event_stroke is not None:  # a stroke open across the switch ends here
             self._log(lambda: self._close_brush_stroke('object_change'))
         self._log(lambda: self._emit(ObjectSelected(
             old=int(old_object), new=number, origin=origin,
@@ -1646,7 +1647,7 @@ class MainController():
                     self.interaction = new_interaction
                     self._log(lambda: self._start_click_session(self.curr_object, self.curr_ti))
 
-                event_before = self._log_capture(self._click_before)
+                event_before = self._log_capture(self._curr_object_snapshot)
                 t_push = time.perf_counter()
                 # 1. Aplica o seu clique atual (ex: Botão Esquerdo no cano)
                 self.interaction.push_point(x, y, is_neg=(action == 'right'))
@@ -1829,7 +1830,7 @@ class MainController():
         self.gui.frame_name.setText(self.res_man.names[self.curr_ti] + '.jpg')
 
     def set_vis_mode(self):
-        event_old = getattr(self, 'vis_mode', None)  # log only
+        event_old = getattr(self, 'vis_mode', None)
         self.vis_mode = self.gui.combo.currentText()
         self._log(lambda: self._setting_changed('vis_mode', event_old, self.vis_mode, VisChanged))
         self.show_current_frame()
@@ -1839,7 +1840,7 @@ class MainController():
         self.res_man.save_mask(self.curr_ti, self.curr_mask)
 
     def on_slider_update(self):
-        # audit: a stroke still open when the frame changes ends here, on the old frame's mask
+        # a stroke still open when the frame changes ends here, on the old frame's mask
         if self._event_stroke is not None:
             self._log(lambda: self._close_brush_stroke('frame_change'))
         # 1. Captura para onde o slider foi movido
@@ -2596,7 +2597,7 @@ class MainController():
             self.update_gpu_gauges()
 
     def on_play_video_timer(self):
-        event_from = self.curr_ti  # log only: curr_ti moves before the slider does
+        event_from = self.curr_ti  # curr_ti moves before the slider does
         self.curr_ti += 1
         if self.curr_ti > self.T - 1:
             self.curr_ti = 0
@@ -2650,18 +2651,17 @@ class MainController():
         self.hit_number_key(object_id, origin='dial')
 
     def on_fps_dial_change(self):
-        event_old = getattr(self, 'output_fps', None)  # log only
+        event_old = getattr(self, 'output_fps', None)
         self.output_fps = self.gui.fps_dial.value()
         self._log(lambda: self._setting_changed('output_fps', event_old, self.output_fps))
 
     def on_bitrate_dial_change(self):
-        event_old = getattr(self, 'output_bitrate', None)  # log only
+        event_old = getattr(self, 'output_bitrate', None)
         self.output_bitrate = self.gui.bitrate_dial.value()
         self._log(lambda: self._setting_changed('output_bitrate', event_old, self.output_bitrate))
 
     def on_add_object(self, *, origin: str = 'user'):
-        # origin ('user' | 'auto' for YOLO flows) is only read by the event log; keyword-only so
-        # clicked(bool) cannot land in it
+        # origin ('user' | 'auto' for YOLO flows) is keyword-only so clicked(bool) cannot land in it
         self.reset_this_interaction(cause='add_object') # Clear pending clicks
 
         if hasattr(self.click_ctrl, 'reset_context'):
@@ -2709,7 +2709,6 @@ class MainController():
         self.curr_frame_dirty = False
 
     def reset_this_interaction(self, cause: str = 'other'):
-        # cause is only read by the event log (click_session_end)
         self._log(lambda: self._end_click_session(cause))
         self.complete_interaction()
         self.interacted_prob = None
@@ -2729,7 +2728,7 @@ class MainController():
         self.show_current_frame()
 
     def on_reset_object(self):
-        event_before = self._log_capture(self._click_before)  # obj, frame, area_before
+        event_before = self._log_capture(self._curr_object_snapshot)  # obj, frame, area_before
         self.curr_mask[self.curr_mask == self.curr_object] = 0
         if self.curr_prob is not None:
             self.curr_prob[self.curr_object] = 0
@@ -2762,7 +2761,7 @@ class MainController():
             self.gui.text(f"Removal of object {object_id} cancelled.")
             return
         event_before = self._log_capture(lambda: self._removal_before(object_id))
-        event_saved = []  # log only: frames already written without the object
+        event_saved = []  # frames already written without the object
         event_logged = False
 
         self.gui.text(f"Removing object {object_id} from all frames. Please wait...")
@@ -2894,7 +2893,7 @@ class MainController():
 
         self.gui.text(f"Undoing deletion of Object {obj_id}...")
         self.gui.process_events()
-        event_restored = 0  # log only: frames restored before a failure
+        event_restored = 0  # frames restored before a failure
 
         try:
             # 1. Restaurar Soft Masks
@@ -3095,7 +3094,7 @@ class MainController():
             self.gui.text(f'Expected {self.num_objects} objects. Got {mask.max()} objects instead.')
         else:
             self.gui.text(f'Mask file {file_name} loaded.')
-            # audit: objects of the mask about to be replaced (gone after import -> 'cleared')
+            # objects of the mask about to be replaced (gone after import -> 'cleared')
             event_before = self._log_capture(
                 lambda: sorted(measure.areas(self.curr_mask)) if self.curr_mask is not None
                 else [])
@@ -3152,13 +3151,13 @@ class MainController():
             self.gui.text(f'{file_name} not found.')
 
     def on_set_save_visualization_mode(self):
-        event_old = getattr(self, 'save_visualization_mode', None)  # log only
+        event_old = getattr(self, 'save_visualization_mode', None)
         self.save_visualization_mode = self.gui.save_visualization_combo.currentText()
         self._log(lambda: self._setting_changed('save_visualization_mode', event_old,
                                                 self.save_visualization_mode))
 
     def on_save_soft_mask_toggle(self):
-        event_old = getattr(self, 'save_soft_mask', None)  # log only
+        event_old = getattr(self, 'save_soft_mask', None)
         self.save_soft_mask = self.gui.save_soft_mask_checkbox.isChecked()
         self._log(lambda: self._setting_changed('save_soft_mask', event_old, self.save_soft_mask))
 

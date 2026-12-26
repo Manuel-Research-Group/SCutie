@@ -1091,7 +1091,7 @@ class GUI(QWidget):
         self.object_panel.conn_count.setText(f"{self._conn_total} / {self.conn_max_spinbox.value()}")
 
     def _change_brush_size(self, delta: int):
-        old_size = self.controller.brush_size  # audit only
+        old_size = self.controller.brush_size
         new_val = max(1, min(200, self.brush_size_dial.value() + delta))
         self.brush_size_dial.blockSignals(True)
         self.brush_size_dial.setValue(new_val)
@@ -1228,7 +1228,7 @@ class GUI(QWidget):
         return x, y
 
     def on_brush_size_change(self):
-        old_size = self.controller.brush_size  # audit only
+        old_size = self.controller.brush_size
         self.controller.brush_size = self.brush_size_dial.value()
         self.text(f"Brush size changed to: {self.controller.brush_size}")
         self.controller._log(lambda: self._event_brush_log().dial_changed(
@@ -1238,7 +1238,7 @@ class GUI(QWidget):
         self.controller.show_current_frame()
 
     def closeEvent(self, event):
-        # audit-only event log: session_end (no-op when the log is inactive)
+        # event log session_end (no-op when the log is inactive)
         try:
             self.controller.on_app_closing('window_close')
         except Exception:

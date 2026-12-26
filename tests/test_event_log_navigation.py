@@ -89,7 +89,7 @@ class _Slider:
 
 class _Fake:
     _METHODS = ('_log', '_log_capture', '_emit', 'on_slider_update', 'on_next_frame',
-                'on_prev_frame', 'on_jump_to_frame', 'on_play_video_timer', '_frame_changed',
+                'on_prev_frame', 'on_jump_to_frame', 'on_play_video_timer', '_frame_changed', '_checkpoint_provenance',
                 '_close_brush_stroke', '_end_click_session', 'on_app_closing', 'hit_number_key',
                 'set_vis_mode', 'on_configure_scale', 'on_fps_dial_change',
                 'on_bitrate_dial_change', 'on_set_save_visualization_mode',

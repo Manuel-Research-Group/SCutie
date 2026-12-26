@@ -25,7 +25,7 @@ class _Mask:
 
 class _Fake:
     _METHODS = ('_log', '_log_capture', '_emit', '_click_ignored', '_start_click_session',
-                '_end_click_session', '_click_before', '_emit_click', 'reset_this_interaction',
+                '_end_click_session', '_curr_object_snapshot', '_emit_click', 'reset_this_interaction',
                 'on_bbox_complete')
 
     def __getattr__(self, name):
@@ -67,7 +67,7 @@ def _count_nonzero(monkeypatch):
 
 
 def _click(c, x=1.0, new_session=False, area_after=10):
-    before = c._log_capture(c._click_before)
+    before = c._log_capture(c._curr_object_snapshot)
     c.curr_mask = _Mask({c.curr_object: area_after})
     c._log(lambda: c._emit_click(before, {'area_after_model': 12, 'suppressed_other_px': 3},
                                  x, 2.0, positive=True, latency_ms=4.0,
@@ -124,7 +124,7 @@ def test_inactive_bus_computes_nothing_and_reset_behaves_the_same():
 def test_capture_error_returns_none_and_click_is_skipped():
     c = _Fake()
     c.curr_object = 'bad'  # int() fails inside the capture
-    assert c._log_capture(c._click_before) is None
+    assert c._log_capture(c._curr_object_snapshot) is None
     c._log(lambda: c._emit_click(None, None, 0, 0, positive=True, latency_ms=1.0,
                                  new_session=False))
     assert c.events == []

@@ -70,7 +70,8 @@ class _Mask:
 class _Fake:
     _METHODS = ('_log', '_log_capture', '_emit', 'apply_brush', 'finish_brush_stroke',
                 'on_slider_update', '_open_brush_stroke', '_close_brush_stroke', 'set_selection_tool',
-                'set_app_mode', 'hit_number_key', 'on_add_object', 'on_object_dial_change', '_frame_changed')
+                'set_app_mode', 'hit_number_key', 'on_add_object', 'on_object_dial_change', '_frame_changed',
+                '_checkpoint_provenance')
 
     def __getattr__(self, name):
         if name in self._METHODS:

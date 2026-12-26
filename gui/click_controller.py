@@ -8,7 +8,7 @@ class ClickController:
     def __init__(self, checkpoint_path: str, device: str = 'cuda', max_size: int = 800):
         model = utils.load_is_model(checkpoint_path, device, cpu_dist_maps=True)
 
-        self.checkpoint_path = checkpoint_path  # audit only (event log descriptor)
+        self.checkpoint_path = checkpoint_path  # read by the event log descriptor
         self.max_size = max_size
         self.zoomin_params = {
             'skip_clicks': 1,

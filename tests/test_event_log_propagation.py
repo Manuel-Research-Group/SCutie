@@ -90,8 +90,8 @@ class _Fake:
     _METHODS = ('_log', '_log_capture', '_emit', 'on_forward_propagation',
                 'on_backward_propagation', 'on_propagate_forward_selected',
                 '_propagation_pause_requested', '_propagation_flags', '_propagation_started',
-                '_propagation_frame_record', '_propagation_ended', '_reference_committed',
-                '_perm_tokens', '_memory_tokens', '_memory_params', '_memory_params_changed',
+                '_propagation_frame_record', '_propagation_ended', '_checkpoint_provenance', '_reference_committed',
+                '_tokens_or_none', '_perm_tokens', '_memory_tokens', '_memory_params', '_memory_params_changed',
                 'on_clear_memory', 'on_clear_non_permanent_memory', 'update_config')
 
     def __getattr__(self, name):
