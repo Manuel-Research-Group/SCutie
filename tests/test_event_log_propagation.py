@@ -257,9 +257,10 @@ def test_propagation_frame_record(monkeypatch):
         'run_id': '01234567-1', 'frame': 6, 'idx': 2,
         'objects': {'1': changes[1], '3': changes[3], '4': changes[4]},
         'preserved_px': 7, 'conflict_px': 1, 'overwrote_corrected': [3, 4], 'ms': 500.0}
-    # the tracker took the frame over: 1 and 3 propagated, 4 has no pixels left
+    # the tracker took the frame over: 1 and 3 propagated, 4 has no pixels left -> cleared
     assert c.provenance.state(6, 1)['source'] == 'propagated'
-    assert c.provenance.state(6, 4)['source'] == 'brush'
+    assert c.provenance.state(6, 4)['source'] == 'cleared'
+    assert not c.provenance.is_manually_edited(6, 4)
 
 
 def test_propagation_frame_record_real_measure():

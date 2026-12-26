@@ -280,6 +280,7 @@ class MaskImported(Event):
     file: str
     frames: list
     objs: list
+    objs_before: Optional[list] = None  # objects in the mask it replaced (None: not captured)
 
 
 @dataclass(kw_only=True)

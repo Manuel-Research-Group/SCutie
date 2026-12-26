@@ -3089,13 +3089,17 @@ class MainController():
             self.gui.text(f'Expected {self.num_objects} objects. Got {mask.max()} objects instead.')
         else:
             self.gui.text(f'Mask file {file_name} loaded.')
+            # audit: objects of the mask about to be replaced (gone after import -> 'cleared')
+            event_before = self._log_capture(
+                lambda: sorted(measure.areas(self.curr_mask)) if self.curr_mask is not None
+                else [])
             self.curr_image_torch = self.curr_prob = None
             self.curr_mask = mask
             self.show_current_frame()
             self.save_current_mask()
             self._log(lambda: self._emit(MaskImported(
                 file=str(file_name), frames=[int(self.curr_ti)],
-                objs=sorted(measure.areas(mask)))))
+                objs=sorted(measure.areas(mask)), objs_before=event_before)))
 
         ''' 
         # --- INÍCIO DA CORREÇÃO ---

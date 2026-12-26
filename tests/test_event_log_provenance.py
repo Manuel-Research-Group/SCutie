@@ -200,6 +200,36 @@ def test_from_events_skips_malformed_and_counts():
     assert tr.state(0, 1)['source'] == 'click'
 
 
+def test_propagation_empties_edited_object_clears_it():
+    tr = ProvenanceTracker(None)
+    tr(env('click', obj=1, frame=10))
+    assert tr.is_manually_edited(10, 1)
+    tr(env('propagation_frame', run_id='r1', frame=10,
+           objects={'1': {'area_before': 5, 'area_after': 0, 'iou': None}}))
+    st = tr.state(10, 1)
+    assert st == {'source': 'cleared', 'run_id': 'r1', 'edited_after_propagation': False,
+                  'ops': []}
+    assert not tr.is_manually_edited(10, 1)
+    prop(tr, 10, [1], run_id='r2')  # reappears: plain propagated, not a corrected frame
+    assert tr.state(10, 1)['source'] == 'propagated' and not tr.is_manually_edited(10, 1)
+
+
+def test_import_clears_objects_absent_from_imported_mask():
+    tr = ProvenanceTracker(None)
+    tr(env('click', obj=1, frame=4))
+    tr(env('click', obj=2, frame=4))
+    tr(env('mask_imported', file='m.png', frames=[4], objs=[2], objs_before=[1, 2]))
+    assert tr.state(4, 1)['source'] == 'cleared' and not tr.is_manually_edited(4, 1)
+    assert tr.state(4, 2)['source'] == 'import'
+
+
+def test_import_without_objs_before_is_back_compatible():
+    tr = ProvenanceTracker(None)
+    tr(env('click', obj=1, frame=4))
+    tr(env('mask_imported', file='m.png', frames=[4], objs=[2]))
+    assert tr.state(4, 1)['source'] == 'click' and tr.state(4, 2)['source'] == 'import'
+
+
 def test_from_events_records_first_handler_error():
     good = json.dumps(env('click', obj=1, frame=0))
     bad1 = json.dumps(env('click', frame=0))  # missing obj -> KeyError

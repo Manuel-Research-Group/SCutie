@@ -66,7 +66,7 @@ def test_polyline_events_data():
 def test_import_and_attribute_events_data():
     e = MaskImported(file='/a/m.png', frames=[3], objs=[1, 2])
     assert e.NAME == 'mask_imported'
-    assert e.data() == {'file': '/a/m.png', 'frames': [3], 'objs': [1, 2]}
+    assert e.data() == {'file': '/a/m.png', 'frames': [3], 'objs': [1, 2], 'objs_before': None}
     e = LayerImported(file='/a/l.png')
     assert e.NAME == 'layer_imported' and e.data() == {'file': '/a/l.png'}
     e = ObjectAttributeChanged(obj=2, field='size', old=None, new='DN50')
@@ -90,7 +90,7 @@ class _Fake:
                 'on_label_changed', 'on_model_changed', 'on_size_changed',
                 'on_reference_changed', 'on_inverted_changed', '_attribute_before',
                 '_attribute_changed', '_object_removal_cancelled', '_object_removed',
-                '_undo_logged', 'on_import_layer', '_layer_imported')
+                '_undo_logged', 'on_import_layer', '_layer_imported', 'on_import_mask')
 
     def __getattr__(self, name):
         if name in self._METHODS:
@@ -333,3 +333,39 @@ def test_exclusion_polygon_rejected_logs_ok_false():
     c.gui.text.assert_called_once_with("Exclusion polygon requires at least 3 vertices.")
     assert _data(c) == [('exclusion_polygon_applied',
                          {'obj': 2, 'frame': 5, 'n_vertices': 2, 'ok': False, **NO_DIFF})]
+
+
+class _ImportMask:
+    def __init__(self, tag, h=4, w=5):
+        self.tag, self.shape = tag, (h, w)
+
+    def max(self):
+        return 2
+
+
+@pytest.mark.parametrize('active', [True, False])
+def test_import_mask_logs_objects_before(monkeypatch, active):
+    mc = _mc_module()
+    areas = {'old': {1: 3, 2: 4}, 'new': {2: 5}}
+    seen = []
+
+    def fake_areas(mask):
+        seen.append(mask.tag)
+        return areas[mask.tag]
+    monkeypatch.setattr(mc.measure, 'areas', fake_areas)
+    c = _Fake(active=active)
+    c.h, c.w, c.num_objects = 4, 5, 3
+    c.curr_mask = _ImportMask('old')
+    new = _ImportMask('new')
+    c.gui.open_file.return_value = 'm.png'
+    c.res_man = MagicMock()
+    c.res_man.import_mask.return_value = new
+    c.show_current_frame = lambda *a, **k: None
+    c.save_current_mask = lambda: c.saved.append(('mask', c.curr_mask.tag))
+    c.on_import_mask()
+    assert c.curr_mask is new and c.saved == [('mask', 'new')]
+    if not active:
+        assert c.events == [] and seen == []
+        return
+    assert _data(c) == [('mask_imported', {'file': 'm.png', 'frames': [5], 'objs': [2],
+                                           'objs_before': [1, 2]})]

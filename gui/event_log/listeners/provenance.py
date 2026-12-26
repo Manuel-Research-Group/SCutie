@@ -78,6 +78,9 @@ class ProvenanceTracker:
         for obj, info in d['objects'].items():
             if info['area_after'] > 0:
                 self._set(d['frame'], obj, 'propagated', d['run_id'])
+            elif (int(d['frame']), int(obj)) in self._entries:
+                # the run left no pixels: an older (e.g. manual) source would be stale
+                self._set(d['frame'], obj, 'cleared', d['run_id'])
 
     def _on_click(self, d):
         self._edit(d['frame'], d['obj'], 'click')
@@ -121,6 +124,11 @@ class ProvenanceTracker:
             self._set(f, obj, 'cleared')
 
     def _on_undo(self, d):
+        """Restore the entries snapshotted by the matching object_removed.
+
+        ``result='failed'`` is ignored even when ``n_frames`` > 0: the event carries no reliable
+        list of which frames were restored, so their entries stay 'cleared'.
+        """
         if d.get('result') != 'restored' or d.get('obj') is None:
             return
         stack = self._removed.get(int(d['obj']))
@@ -139,9 +147,12 @@ class ProvenanceTracker:
                 self._set(d['frame'], obj, 'preexisting')
 
     def _on_mask_imported(self, d):
+        gone = [o for o in (d.get('objs_before') or []) if o not in d['objs']]  # absent: old log
         for f in d['frames']:
             for obj in d['objs']:
                 self._set(f, obj, 'import')
+            for obj in gone:
+                self._set(f, obj, 'cleared')
 
     def _on_deprecated_feature_used(self, d):
         if d.get('frame') is None or d.get('obj') is None:
