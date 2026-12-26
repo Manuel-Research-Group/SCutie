@@ -23,6 +23,9 @@ import numpy as np
 from PIL import Image
 
 # JSONs por objeto dos quais um id removido sai por completo.
+# Auditoria do workspace de origem; não pertence ao derivado.
+EVENT_LOG_FILES = ("events.jsonl", "provenance.json")
+
 DROP_FILES = ("models.json", "sizes.json", "references.json", "clicks.json")
 
 
@@ -131,7 +134,7 @@ def main(argv=None):
     models = _parse_models(args.model)
     ids = _parse_ids(args.remove_ids)
 
-    shutil.copytree(src, dst)
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns(*EVENT_LOG_FILES))
     rename_models(dst, models)
     changed = remove_objects(dst, ids) if ids else 0
     if args.disable_inverted_flag:

@@ -136,3 +136,30 @@ def test_refuses_dst_inside_src_or_equal():
         assert sorted(os.listdir(src)) == before
         with Image.open(os.path.join(src, "masks", "0000001.png")) as m:
             assert m.getpixel((3, 0)) == 3
+
+
+def _tree(root):
+    out = {}
+    for d, _, files in os.walk(root):
+        for f in files:
+            p = os.path.join(d, f)
+            with open(p, "rb") as fh:
+                out[os.path.relpath(p, root)] = fh.read()
+    return out
+
+
+def test_derive_skips_event_files():
+    with tempfile.TemporaryDirectory() as tmp:
+        src = _make_src(tmp)
+        dst_plain = os.path.join(tmp, "dst_plain")
+        assert _run(src, dst_plain, *FULL_ARGS).returncode == 0
+        with open(os.path.join(src, "events.jsonl"), "w") as f:
+            f.write('{"event": "session_start"}\n')
+        _write(os.path.join(src, "provenance.json"), {"v": 1, "entries": {}})
+        dst = os.path.join(tmp, "dst")
+        r = _run(src, dst, *FULL_ARGS)
+        assert r.returncode == 0, r.stderr
+        assert not os.path.exists(os.path.join(dst, "events.jsonl"))
+        assert not os.path.exists(os.path.join(dst, "provenance.json"))
+        assert os.path.exists(os.path.join(src, "events.jsonl"))
+        assert _tree(dst) == _tree(dst_plain)
