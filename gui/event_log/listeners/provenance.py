@@ -22,6 +22,7 @@ class ProvenanceTracker:
         self._removed: dict = {}  # obj -> stack of {frame: entry copy or None}
         self._dirty = False
         self.skipped_lines = 0  # malformed envelopes ignored by from_events
+        self.first_error: Optional[str] = None  # repr of the first handler error in from_events
 
     # ---- queries ----
     def state(self, frame: int, obj: int) -> Optional[dict]:
@@ -168,7 +169,8 @@ class ProvenanceTracker:
 
         This is the startup path: pass the provenance.json ``path`` so later events continue from
         the replayed state and the first ``save()`` writes the full set. Malformed lines (truncated
-        tail, non-dict, missing keys) are skipped and counted in ``skipped_lines``.
+        tail, non-dict, missing keys) are skipped and counted in ``skipped_lines``; the repr of the
+        first handler exception is kept in ``first_error``.
         """
         tracker = cls(path)
         for line in lines:
@@ -179,8 +181,14 @@ class ProvenanceTracker:
                 envelope = json.loads(line)
                 if not isinstance(envelope, dict) or not isinstance(envelope.get('event'), str):
                     raise ValueError('not an envelope')
-                tracker(envelope)
-            except (ValueError, KeyError, TypeError, AttributeError):
+            except ValueError:
                 tracker.skipped_lines += 1
+                continue
+            try:
+                tracker(envelope)
+            except (ValueError, KeyError, TypeError, AttributeError) as e:
+                tracker.skipped_lines += 1
+                if tracker.first_error is None:
+                    tracker.first_error = repr(e)
         tracker._dirty = bool(tracker._entries)
         return tracker

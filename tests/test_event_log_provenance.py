@@ -198,3 +198,13 @@ def test_from_events_skips_malformed_and_counts():
     tr = ProvenanceTracker.from_events(lines)
     assert tr.skipped_lines == 5
     assert tr.state(0, 1)['source'] == 'click'
+
+
+def test_from_events_records_first_handler_error():
+    good = json.dumps(env('click', obj=1, frame=0))
+    bad1 = json.dumps(env('click', frame=0))  # missing obj -> KeyError
+    bad2 = json.dumps(env('object_frame_cleared', obj=1))
+    tr = ProvenanceTracker.from_events([good, bad1, bad2, '{trunc'])
+    assert tr.skipped_lines == 3
+    assert tr.first_error == repr(KeyError('obj'))
+    assert ProvenanceTracker.from_events([good]).first_error is None

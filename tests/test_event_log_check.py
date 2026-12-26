@@ -126,3 +126,39 @@ def test_merge_appends_offline_edit_only_if_log_exists(with_log):
         assert e["data"] == {"script": "merge_objects.py",
                              "argv": ["--workspace", ws, "--merge", "1:2"], "ids": [1, 2]}
         assert _check(ws)[1]["offline_lines"] == 1
+
+
+def test_check_truncated_fragment_before_session_start_is_resume():
+    with tempfile.TemporaryDirectory() as tmp:
+        lines = [_env(1, "session_start"), '{"v": 1, "se',
+                 _env(1, "session_start", "s2"), _env(2, "session_end", "s2")]
+        rc, out, _ = _check(_ws(tmp, lines))
+        assert rc == 0
+        assert out["truncated_before_resume"] == [2] and out["invalid_lines"] == []
+        assert out["abnormal_sessions"] == ["s1"]
+
+
+def test_check_truncated_fragment_before_offline_line_is_resume():
+    with tempfile.TemporaryDirectory() as tmp:
+        offline = json.dumps({"v": 1, "seq": None, "session": None, "event": "offline_edit",
+                              "source": "offline"})
+        lines = [_env(1, "session_start"), '{"v": 1, "se', offline, "{broken", _env(2, "click")]
+        rc, out, _ = _check(_ws(tmp, lines))
+        assert rc == 1
+        assert out["truncated_before_resume"] == [2] and out["invalid_lines"] == [4]
+
+
+def test_check_missing_log_exits_2_without_traceback():
+    with tempfile.TemporaryDirectory() as tmp:
+        rc, out, r = _check(tmp)
+        assert rc == 2 and out is None
+        assert "events.jsonl" in r.stderr and "Traceback" not in r.stderr
+
+
+def test_check_reports_provenance_first_error():
+    with tempfile.TemporaryDirectory() as tmp:
+        lines = [_env(1, "session_start"), _env(2, "click", data={"frame": 1}),
+                 _env(3, "session_end")]
+        rc, out, _ = _check(_ws(tmp, lines))
+        assert rc == 0 and out["skipped_lines"] == 1
+        assert "KeyError" in out["provenance_first_error"]
