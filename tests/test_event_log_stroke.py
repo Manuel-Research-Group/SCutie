@@ -325,3 +325,14 @@ def test_stroke_add_error_is_guarded(diffs):
     c._event_stroke.add = boom
     c.apply_brush(2, 2, False)  # must not raise into the GUI
     assert len(c.errors) == 1 and 'vis' in c.calls
+
+
+def test_object_change_and_brush_end_the_click_interaction(diffs):
+    """The next click must start from the mask on screen, not from the old interaction."""
+    c = _Fake()
+    c.hit_number_key(3)
+    assert c.calls == [('reset', 'object_change')]
+    c.calls.clear()
+    c.apply_brush(1, 1, False)
+    c.finish_brush_stroke()
+    assert ('reset', 'brush') in c.calls

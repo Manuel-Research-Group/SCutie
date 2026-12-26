@@ -997,6 +997,7 @@ class MainController():
         self.save_current_mask()
         self.curr_frame_dirty = False
         self._log(lambda: self._close_brush_stroke('release'))
+        self.reset_this_interaction(cause='brush')  # the next click edits the painted mask
 
     def on_init_frame_from_yolo(self):
         """
@@ -1712,8 +1713,7 @@ class MainController():
 
         self.curr_object = number
         self.gui.object_dial.setValue(number)
-        if self.click_ctrl is not None:
-            self.click_ctrl.unanchor()
+        self.reset_this_interaction(cause='object_change')
         self.gui.text(f'Current object changed to {number}.')
         self.gui.set_object_color(number)
         self.show_current_frame()
@@ -2110,14 +2110,6 @@ class MainController():
         with autocast(self.device, enabled=(self.amp and self.device == 'cuda')):
             self.convert_current_image_mask_torch()
 
-            # *** DEBUG LOG 1 ***
-            print(f"\n=== DEBUG: Início on_propagate ===")
-            print(f"curr_ti: {self.curr_ti}")
-            print(f"num_objects (self): {self.num_objects}")
-            print(f"num_objects (cfg): {self.cfg['num_objects']}")
-            print(f"curr_prob.shape: {self.curr_prob.shape if self.curr_prob is not None else 'None'}")
-            print(f"curr_mask unique values: {np.unique(self.curr_mask)}")
-            
             self.gui.text(f'Propagation started at t={self.curr_ti}.')
             
             # --- Gerenciamento Inteligente de Memória ---
@@ -2127,7 +2119,6 @@ class MainController():
             
             # Sempre limpa no frame 0 (início do vídeo)
             if self.curr_ti == 0:
-                print(f"DEBUG: Limpando memória sensorial (frame 0)")
                 self.processor.clear_sensory_memory()
             # ------------------------------------------------------
 
@@ -2136,25 +2127,15 @@ class MainController():
             self.curr_prob = index_numpy_to_one_hot_torch(self.curr_mask, self.num_objects + 1).to(
                 self.device, non_blocking=True)
 
-            # *** DEBUG LOG 2 ***
-            print(f"DEBUG: Após limpeza de fantasmas")
-            print(f"curr_prob.shape: {self.curr_prob.shape}")
-            print(f"curr_mask unique values: {np.unique(self.curr_mask)}")
-
-            print(f"DEBUG: Chamando processor.update_config() com num_objects={self.cfg['num_objects']}")
             self.processor.update_config(self.cfg)
             
             # Reinicializa o processador se o num_objects mudou
             if hasattr(self, '_last_propagation_num_objects'):
                 if (self.active_propagator == 'Cutie'
                         and self._last_propagation_num_objects != self.num_objects):
-                    print(f"DEBUG: Recriando InferenceCore para suportar {self.num_objects} objetos")
                     self.processor = InferenceCore(self.cutie, self.cfg)
-                    print(f"DEBUG: InferenceCore recriado com sucesso")
             
             # 2. Inicialização / Reinserção
-            print(f"DEBUG: Chamando processor.step() com force_permanent=True")
-            
             idx_mask_np = torch_prob_to_numpy_mask(self.curr_prob)
             idx_mask_torch = torch.from_numpy(idx_mask_np).to(self.device, dtype=torch.long)
             
@@ -2166,9 +2147,6 @@ class MainController():
             self.is_active_lut[self.active_prop_objects] = True
             self._log(lambda: self._propagation_started(event_flags))
             
-            print(f"DEBUG: idx_mask unique values: {torch.unique(idx_mask_torch)}")
-            print(f"DEBUG: Passando object_ids: {all_object_ids}")
-            
             self.curr_prob = self.processor.step(
                 self.curr_image_torch,
                 idx_mask_torch,
@@ -2178,8 +2156,6 @@ class MainController():
             )
             self._log(lambda: self._reference_committed(
                 self._event_run['perm_before'], self._event_run['active'], implicit=True))
-            
-            print(f"DEBUG: Após primeiro step(), curr_prob.shape = {self.curr_prob.shape}")
             
             self.curr_mask = torch_prob_to_numpy_mask(self.curr_prob)
             
@@ -2208,10 +2184,6 @@ class MainController():
                 self.curr_image_torch = self.curr_image_torch.to(self.device, non_blocking=True)
                 self.propagate_fn()
 
-                # *** DEBUG LOG 4 ***
-                print(f"\n--- DEBUG: Frame {self.curr_ti} (iteração {frame_count}) ---")
-                print(f"curr_prob.shape antes do step: {self.curr_prob.shape}")
-
                 # O propagador ativo (Cutie ou SAM 3) processa o frame (a única passada pela rede neural no loop)
                 try:
                     self.curr_prob = self.processor.step(self.curr_image_torch)
@@ -2220,8 +2192,6 @@ class MainController():
                     event_exit = 'propagator_error'
                     break
                 
-                print(f"curr_prob.shape após step: {self.curr_prob.shape}")
-
                 # ==========================================================
                 # 2. IMPOSIÇÃO DA RESTRIÇÃO GEOMÉTRICA (POLYLINE — PROPAGAÇÃO)
                 # Aplica a barreira de TODOS os objetos que possuem cerca ativa,
@@ -2238,12 +2208,10 @@ class MainController():
                 # ==========================================================
 
                 # --- MASK PRESERVATION ---
-                print(f"DEBUG MASK: single_object_propagation={self.single_object_propagation}")
                 if self.single_object_propagation is not None:
                     # Single-object mode: keep only the selected object's channel from CUTIE
                     sel_id = self.single_object_propagation
                     propagated_channel = self.curr_prob[sel_id].clone()
-                    print(f"DEBUG MASK: sel_id={sel_id}, propagated_channel max={propagated_channel.max():.4f}, nonzero={(propagated_channel > 0.5).sum().item()}")
 
                     # Load existing mask from disk
                     existing_mask_np = self.res_man.get_mask(self.curr_ti)
@@ -2273,8 +2241,6 @@ class MainController():
 
                 else:
                     # Normal multi-object mode: existing preservation logic
-                    propagated_mask_raw = torch.argmax(self.curr_prob, dim=0)
-                    print(f"DEBUG MASK: normal mode, argmax unique: {torch.unique(propagated_mask_raw).cpu().numpy()}")
                     existing_mask_np = self.res_man.get_mask(self.curr_ti)
                     if existing_mask_np is not None:
                         existing_mask_t = torch.from_numpy(existing_mask_np).to(self.device, dtype=torch.long)
@@ -2296,14 +2262,12 @@ class MainController():
 
                 # Mantém o array numpy atualizado para as funções de visualização da UI
                 self.curr_mask = torch_prob_to_numpy_mask(self.curr_prob)
-                print(f"DEBUG MASK: curr_mask unique after preservation: {np.unique(self.curr_mask)}")
 
                 # --- FISCAL YOLO (disabled during single-object propagation) ---
                 yolo_candidates = self.yolo_data.get(self.curr_ti, []) if self.single_object_propagation is None else []
                 stop_propagation = False
                 if yolo_candidates:
                     high_conf_candidates = [c for c in yolo_candidates if c['confidence'] > 0.8]
-                    print(f"DEBUG: {len(high_conf_candidates)} candidatos YOLO com confiança > 0.8")
                     
                     for det in high_conf_candidates:
                         bbox = det['bbox_xyxy']
@@ -2314,26 +2278,18 @@ class MainController():
                             # Ação Automática SAM
                             next_obj_id = self.num_objects + 1
                             
-                            print(f"DEBUG: Tentando adicionar objeto {next_obj_id}")
-                            print(f"DEBUG: curr_prob.shape ANTES de expansão: {self.curr_prob.shape}")
-                            
                             # Chama API
                             mask_tensor = self.sam_ctrl.predict_bbox(
                                 self.curr_image_np, bbox, frame_idx=self.curr_ti, obj_id=next_obj_id
                             )
                             
                             if mask_tensor is not None:
-                                print(f"DEBUG: Máscara SAM recebida, shape: {mask_tensor.shape}")
-                                
                                 # Expande curr_prob ANTES
                                 old_prob = self.curr_prob
                                 new_shape = (next_obj_id + 1, self.h, self.w)
-                                print(f"DEBUG: Expandindo curr_prob de {old_prob.shape} para {new_shape}")
                                 
                                 self.curr_prob = torch.zeros(new_shape, dtype=old_prob.dtype, device=self.device)
                                 self.curr_prob[:old_prob.shape[0]] = old_prob
-                                
-                                print(f"DEBUG: curr_prob.shape APÓS expansão: {self.curr_prob.shape}")
                                 
                                 # Atualiza metadados
                                 self.on_add_object(origin='auto')
@@ -2347,22 +2303,15 @@ class MainController():
                                 safe_mask_tensor = mask_tensor.clone().squeeze()
                                 safe_mask_tensor[other_objs_mask] = 0.0
                                 
-                                print(f"DEBUG: Atribuindo máscara ao canal {next_obj_id}")
                                 self.curr_prob[next_obj_id] = safe_mask_tensor
                                 
-                                print(f"DEBUG: Chamando aggregate_wbg")
                                 self.curr_prob = aggregate_wbg(self.curr_prob[1:], keep_bg=True, hard=True)
-                                
-                                print(f"DEBUG: curr_prob.shape após aggregate: {self.curr_prob.shape}")
                                 
                                 self.curr_mask = torch_prob_to_numpy_mask(self.curr_prob)
                                 self.object_labels[next_obj_id] = class_name
                                 self.save_labels()
                                 self._log(lambda: self._deprecated(
                                     'yolo', 'auto_add', self.curr_ti, next_obj_id, source='auto'))
-                                
-                                print(f"DEBUG: Objeto {next_obj_id} adicionado com sucesso")
-                                print(f"DEBUG: num_objects atualizado para {self.num_objects}")
                                 
                                 stop_propagation = True
                                 break
@@ -2383,19 +2332,16 @@ class MainController():
                     self.propagating = False
                     self.gui.text(f"Paused for new object {self.num_objects}.")
                     self.hit_number_key(self.num_objects, origin='auto')
-                    print(f"DEBUG: Propagação pausada no frame {self.curr_ti}")
                     event_exit = 'yolo_new_object'
                     break
 
                 if self.curr_ti == 0 or self.curr_ti == self.T - 1:
-                    print(f"DEBUG: Fim do vídeo alcançado (curr_ti={self.curr_ti})")
                     event_exit = 'video_boundary'
                     break
 
             self._log(lambda: self._propagation_ended(frame_count, event_exit))
             if self.active_propagator in SAM_MODELS:
                 self.processor.end_run()
-            print(f"=== DEBUG: Fim on_propagate ===\n")
 
             if self.single_object_propagation is not None:
                 self.gui.text(f'Single-object propagation completed at t={self.curr_ti}.')

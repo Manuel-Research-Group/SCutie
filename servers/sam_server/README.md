@@ -51,9 +51,9 @@ These follow SAM's own interactive protocol.
 - **Full prompt on every request.** The client always sends the whole prompt, meaning the box plus every click so far. The server replays it:
   - The first click uses multimask output when there is no box, and the candidate with the best predicted IoU is kept.
   - Each later click adds all clicks so far, plus the previous step's low-res logits as `mask_input`.
-- **Results depend only on the prompt.** A result is a pure function of (image, box, clicks). Every prefix is cached, so a new click costs one decoder pass, and undo costs none.
+- **Results depend only on the prompt.** A result is a pure function of (image, box, clicks, prior). Every prefix is cached, so a new click costs one decoder pass, and undo costs none.
 - **YOLO boxes persist.** A YOLO box stays a prompt for every later click on the same object and frame. It is forgotten when the object changes.
-- **Existing masks are not used.** An existing mask (from Cutie or the brush) is **not** passed to SAM, because `mask_input` expects SAM's own logits. The first click on an already-masked object therefore starts a fresh SAM mask, whereas RITM refines the existing one. Keep this in mind when comparing the two.
+- **Existing masks are edited, not replaced.** When the object already has a mask (from propagation, a previous session or the brush), the client sends it as `prior_png` and SAM starts from it (`mask_input`). The client then applies only the connected change under the click: a positive click never removes pixels, a negative click never adds any. To start over, reset the object on that frame first.
 
 ## Propagation with SAM 3
 

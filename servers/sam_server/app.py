@@ -2,7 +2,8 @@
 
   GET  /info     backend descriptor (name, weights sha256, config) for the event log
   POST /images   multipart 'file' = lossless PNG  ->  {image_id, height, width}
-  POST /predict  JSON {image_id, clicks: [[x, y, label], ...], box: [x1,y1,x2,y2] | null}
+  POST /predict  JSON {image_id, clicks: [[x, y, label], ...], box: [x1,y1,x2,y2] | null,
+                 prior_png: base64 PNG of the object's existing mask | null}
                  ->  {height, width, score, mask_png} (8-bit probability PNG, base64)
                  404 when image_id is not (or no longer) embedded: upload it again.
 
@@ -12,7 +13,7 @@
        One run at a time; starting another replaces it. 409 when no run is active.
 
 Coordinates are original-image pixels; label 1 = positive, 0 = negative. Predictions are
-a pure function of (image, box, clicks): see session.run_prompts.
+a pure function of (image, box, clicks, prior): see session.run_prompts.
 """
 import base64
 import io
@@ -34,6 +35,7 @@ class PredictRequest(BaseModel):
     image_id: str
     clicks: List[List[float]] = []
     box: Optional[List[float]] = None
+    prior_png: Optional[str] = None
 
     @field_validator('clicks')
     @classmethod
@@ -49,6 +51,16 @@ class PredictRequest(BaseModel):
         if v is not None and (len(v) != 4 or v[2] <= v[0] or v[3] <= v[1]):
             raise ValueError('box is [x1, y1, x2, y2] with x2 > x1 and y2 > y1')
         return v
+
+
+def decode_prior(png: str, entry: ImageEntry) -> np.ndarray:
+    try:
+        mask = np.asarray(Image.open(io.BytesIO(base64.b64decode(png))).convert('L')) > 127
+    except Exception as exc:  # noqa: BLE001 - any decode failure is the client's
+        raise HTTPException(400, f'cannot decode prior_png: {exc}') from exc
+    if mask.shape != (entry.height, entry.width):
+        raise HTTPException(422, f'prior_png is {mask.shape}, not the size of the image')
+    return mask
 
 
 def encode_prob_png(logits: np.ndarray) -> str:
@@ -100,8 +112,9 @@ def create_app(backend: Backend, cache_images: int = 4) -> FastAPI:
                     raise HTTPException(422, f'click ({x}, {y}) outside the image')
             if not req.clicks and req.box is None:
                 raise HTTPException(422, 'need at least one click or a box')
+            prior = None if req.prior_png is None else decode_prior(req.prior_png, entry)
             pred = run_prompts(backend, entry, [tuple(c) for c in req.clicks],
-                               None if req.box is None else tuple(req.box))
+                               None if req.box is None else tuple(req.box), prior)
             return {'height': entry.height, 'width': entry.width,
                     'score': float(pred.scores[0]),
                     'mask_png': encode_prob_png(pred.mask_logits[0])}

@@ -16,7 +16,7 @@ import numpy as np
 class Prediction:
     mask_logits: np.ndarray  # (C, H, W) float32, original resolution, un-thresholded
     scores: np.ndarray  # (C,) predicted IoU per candidate
-    low_res_logits: np.ndarray  # (C, 256, 256) float32, feed back as mask_input
+    low_res_logits: np.ndarray  # (C, S, S) float32 mask_input, S = Backend.low_res_size
 
 
 @dataclass
@@ -33,6 +33,7 @@ class BackendInfo:
 class Backend:
     info: BackendInfo
     can_propagate = False
+    low_res_size = 256  # side of low_res_logits and of mask_input
 
     def tracker(self) -> Any:
         """Mask propagator with start / step / stop (see sam3_tracker.Sam3Tracker)."""

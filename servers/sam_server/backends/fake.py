@@ -65,4 +65,4 @@ class FakeBackend(Backend):
         n = 3 if multimask else 1
         scores = np.linspace(0.5, 0.9, n).astype(np.float32)
         return Prediction(np.repeat(logits[None], n, 0), scores,
-                          np.zeros((n, 256, 256), dtype=np.float32))
+                          np.zeros((n, self.low_res_size, self.low_res_size), dtype=np.float32))

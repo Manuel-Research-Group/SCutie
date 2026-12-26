@@ -99,3 +99,47 @@ def test_unreachable_server_is_reported():
     with pytest.raises(SamServerError, match='unreachable'):
         ctrl.server_info()
     assert ctrl.predict_bbox(np.zeros((H, W, 3), np.uint8), [1, 1, 5, 5]) is None
+
+
+def _existing():
+    m = torch.zeros(H, W)
+    m[5:25, 5:25] = 1
+    return m
+
+
+def test_clicks_edit_the_existing_mask_instead_of_replacing_it(server):
+    backend, url = server
+    ctrl = SAMClickController(url, device='cpu')
+    img, base = _image(6), _existing()
+    backend.calls.clear()
+    m1 = ctrl.interact(img, 28, 15, True, prev_mask=base[None, None])
+    assert backend.calls == [{'n_points': 1, 'box': False, 'mask_input': True,
+                              'multimask': False}]
+    assert (m1[base > 0.5] > 0.5).all()  # nothing the user had is lost
+    assert m1[15, 30] > 0.5  # and the clicked piece is added
+    m2 = ctrl.interact(img, 8, 8, False)
+    assert m2[8, 8] < 0.5 and m2[15, 30] > 0.5
+    assert not ((m2 > 0.5) & ~(m1 > 0.5)).any()  # a negative click never adds
+    assert torch.equal(ctrl.undo(), m1)
+    assert ctrl.undo() is None
+
+
+def test_new_interaction_starts_from_its_own_mask(server):
+    _, url = server
+    ctrl = SAMClickController(url, device='cpu')
+    img = _image(7)
+    ctrl.interact(img, 28, 15, True, prev_mask=_existing())
+    ctrl.unanchor()
+    m = ctrl.interact(img, 50, 35, True, prev_mask=torch.zeros(H, W))
+    assert m[35, 50] > 0.5 and m[10, 10] < 0.5
+
+
+def test_box_mask_is_kept_when_clicking_after_a_box(server):
+    _, url = server
+    ctrl = SAMClickController(url, device='cpu')
+    img = _image(8)
+    boxed = ctrl.predict_bbox((img[0].permute(1, 2, 0) * 255).round().byte().numpy(),
+                              [10, 10, 30, 30])
+    ctrl.unanchor()
+    m = ctrl.interact(img, 12, 12, True, prev_mask=boxed)
+    assert (m[boxed > 0.5] > 0.5).all()

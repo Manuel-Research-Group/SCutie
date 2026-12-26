@@ -9,14 +9,15 @@ predict_bbox for YOLO boxes and reset_context. Notes:
   * a YOLO box stays a prompt for every later click on the same object and frame;
   * failures raise SamServerError instead of silently returning None.
 
-prev_mask (an existing Cutie/brush mask) is not fed to SAM: SAM's mask_input expects its
-own low-res logits, and a foreign mask there degrades the result. A first click on an
-already-masked object therefore starts a fresh SAM mask for it.
+Clicks on an object that already has a mask edit that mask. SAM gets it as a prompt, but may
+still redraw far from the click, so only the change under the click is applied: a positive
+click never removes pixels and a negative one never adds any (see apply_edit).
 """
 import base64
 import io
 from typing import List, Optional, Sequence
 
+import cv2
 import numpy as np
 import requests
 import torch
@@ -53,6 +54,19 @@ def _to_rgb_uint8(image) -> np.ndarray:
     return np.ascontiguousarray(arr.permute(1, 2, 0).cpu().numpy())
 
 
+def apply_edit(current: torch.Tensor, proposed: torch.Tensor, x: float, y: float,
+               is_positive: bool) -> torch.Tensor:
+    """``current`` plus (or minus) the connected region under the click where they differ."""
+    cur, new = current > 0.5, proposed > 0.5
+    change = (new & ~cur) if is_positive else (cur & ~new)
+    _, regions = cv2.connectedComponents(change.numpy().astype(np.uint8))
+    region = regions[int(y), int(x)]
+    if region == 0:  # no change of the asked kind under the click
+        return current
+    where = torch.from_numpy(regions == region)
+    return torch.where(where, proposed.to(current.dtype), current)
+
+
 class SAMClickController:
     def __init__(self, api_url: str = 'http://127.0.0.1:7263', device='cuda'):
         self.api_url = api_url.rstrip('/')
@@ -64,6 +78,8 @@ class SAMClickController:
         self.box: Optional[List[float]] = None
         self.box_image_id: Optional[str] = None
         self._rgb: Optional[np.ndarray] = None
+        self._prior_png: Optional[str] = None  # the mask being edited, as sent to the server
+        self._edits: List[torch.Tensor] = []  # that mask, then the result of each click (CPU)
 
     # --- server ---------------------------------------------------------------------
     def server_info(self, refresh: bool = False) -> dict:
@@ -72,7 +88,7 @@ class SAMClickController:
         return self._info
 
     def describe(self) -> ModelDescriptor:
-        return describe_sam(self.server_info(), 'clicker', self.api_url, prev_mask='ignored')
+        return describe_sam(self.server_info(), 'clicker', self.api_url, prev_mask='edited')
 
     def _upload(self, rgb: np.ndarray) -> str:
         buf = io.BytesIO()
@@ -82,10 +98,14 @@ class SAMClickController:
                            ).json()['image_id']
 
     def _predict(self, rgb: np.ndarray, clicks: Sequence, box) -> torch.Tensor:
+        # a box already gives SAM the object; the edit below keeps the mask either way
+        prior = self._prior_png if box is None and clicks else None
+
         def post(ok):
             return sam_request(self.http, 'POST', f'{self.api_url}/predict', ok=ok,
                                json={'image_id': self.image_id, 'clicks': list(clicks),
-                                     'box': box}, timeout=PREDICT_TIMEOUT_S)
+                                     'box': box, 'prior_png': prior},
+                               timeout=PREDICT_TIMEOUT_S)
         r = post(ok=(200, 404))
         if r.status_code == 404:  # evicted from the server LRU
             self.image_id = self._upload(rgb)
@@ -100,6 +120,7 @@ class SAMClickController:
         self.clicks = []
         self.image_id = None
         self._rgb = None
+        self._prior_png, self._edits = None, []
 
     def reset_context(self):
         """Object changed: also forget the YOLO box."""
@@ -110,22 +131,41 @@ class SAMClickController:
     def _active_box(self):
         return self.box if self.box is not None and self.box_image_id == self.image_id else None
 
+    def _set_prior(self, prev_mask: torch.Tensor):
+        mask = prev_mask.detach().float().reshape(prev_mask.shape[-2:]).cpu()
+        self._prior_png, self._edits = None, []
+        if (mask > 0.5).any():
+            buf = io.BytesIO()
+            Image.fromarray((mask > 0.5).numpy().astype(np.uint8) * 255).save(buf, 'PNG')
+            self._prior_png = base64.b64encode(buf.getvalue()).decode('ascii')
+            self._edits = [mask]
+
     def interact(self, image: torch.Tensor, x: int, y: int, is_positive: bool,
                  prev_mask: torch.Tensor = None) -> torch.Tensor:
         if self.image_id is None:
             self._rgb = _to_rgb_uint8(image)
             self.image_id = self._upload(self._rgb)
+        if prev_mask is not None:  # first click of an interaction
+            self._set_prior(prev_mask)
         self.clicks.append([float(x), float(y), 1 if is_positive else 0])
         try:
-            return self._predict(self._rgb, self.clicks, self._active_box())
+            prob = self._predict(self._rgb, self.clicks, self._active_box())
         except SamServerError:
             self.clicks.pop()
             raise
+        if self._edits:
+            edited = apply_edit(self._edits[-1], prob.cpu(), x, y, is_positive)
+            self._edits.append(edited)
+            prob = edited.to(self.device)
+        return prob
 
     def undo(self):
         if not self.clicks:
             return None
         self.clicks.pop()
+        if self._edits:
+            self._edits.pop()
+            return self._edits[-1].to(self.device) if self.clicks else None
         if not self.clicks and self._active_box() is None:
             return None
         return self._predict(self._rgb, self.clicks, self._active_box())

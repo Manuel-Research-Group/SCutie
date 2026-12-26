@@ -17,6 +17,7 @@ from .weights import file_fingerprint
 
 class Sam3Backend(TorchBackend):
     can_propagate = True
+    low_res_size = 288
 
     def __init__(self, checkpoint: Optional[str] = None, device: str = 'cuda'):
         import torch
