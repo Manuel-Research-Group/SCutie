@@ -313,3 +313,14 @@ def test_brush_size_key_flushes_pending_dial_first():
     log.key_changed(200, 200)  # clamped at the limit: no change
     assert [(e.old, e.new, e.origin) for e in events] == [(10, 12, 'dial'), (12, 17, 'key')]
     assert not timer.running
+
+
+def test_stroke_add_error_is_guarded(diffs):
+    c = _Fake()
+    c.apply_brush(1, 1, False)
+
+    def boom(x, y):
+        raise ValueError('bad')
+    c._event_stroke.add = boom
+    c.apply_brush(2, 2, False)  # must not raise into the GUI
+    assert len(c.errors) == 1 and 'vis' in c.calls

@@ -936,7 +936,7 @@ class MainController():
             self._event_stroke = self._log_capture(
                 lambda: self._open_brush_stroke(x, y, is_eraser))
         else:
-            self._event_stroke.add(x, y)
+            self._log(lambda: self._event_stroke.add(x, y))
 
         ix, iy = int(x), int(y)
         radius = self.brush_size
