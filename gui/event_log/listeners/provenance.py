@@ -5,8 +5,6 @@ from typing import Iterable, Optional
 
 MANUAL_SOURCES = ('click', 'brush', 'bbox', 'polyline')
 MANUAL_OPS = ('click', 'brush', 'erase', 'bbox', 'polyline', 'exclusion_polygon')
-_CLICK_OPS = {'click': 'click', 'bbox_drawn': 'bbox', 'polyline_applied': 'polyline',
-              'exclusion_polygon_applied': 'exclusion_polygon'}
 
 
 class ProvenanceTracker:
@@ -164,10 +162,14 @@ class ProvenanceTracker:
         self._dirty = True
 
     # ---- persistence ----
+    def entries_payload(self) -> dict:
+        """The ``entries`` object of provenance.json: ``{'frame:obj': entry}`` in key order."""
+        return {f'{f}:{o}': e for (f, o), e in sorted(self._entries.items())}
+
     def save(self) -> None:
         if self.path is None or not self._dirty:
             return
-        payload = {'v': 1, 'entries': {f'{f}:{o}': e for (f, o), e in sorted(self._entries.items())}}
+        payload = {'v': 1, 'entries': self.entries_payload()}
         tmp = self.path + '.tmp'
         with open(tmp, 'w', encoding='utf-8') as fh:
             json.dump(payload, fh, ensure_ascii=False)

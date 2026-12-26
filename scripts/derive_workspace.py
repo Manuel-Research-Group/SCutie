@@ -22,10 +22,14 @@ import sys
 import numpy as np
 from PIL import Image
 
-# JSONs por objeto dos quais um id removido sai por completo.
-# Auditoria do workspace de origem; não pertence ao derivado.
-EVENT_LOG_FILES = ("events.jsonl", "provenance.json")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
+from gui.event_log.session import LOG_FILES  # noqa: E402
+
+# Auditoria do workspace de origem; não pertence ao derivado.
+EVENT_LOG_FILES = LOG_FILES
+
+# JSONs por objeto dos quais um id removido sai por completo.
 DROP_FILES = ("models.json", "sizes.json", "references.json", "clicks.json")
 
 

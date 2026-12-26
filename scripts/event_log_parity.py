@@ -27,7 +27,12 @@ import sys
 import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXCLUDED = {'events.jsonl', 'provenance.json'}
+sys.path.insert(0, REPO)
+
+from gui.event_log.events import PropagationFrame  # noqa: E402
+from gui.event_log.session import EVENTS_FILE, LOG_FILES, PROVENANCE_FILE  # noqa: E402
+
+EXCLUDED = set(LOG_FILES)
 MARKER = '.event_log_parity'  # marca os workspaces criados por este script (só esses são apagados)
 RUNS = (('off_a', False), ('off_b', False), ('on', True))
 
@@ -212,10 +217,10 @@ def _prepare(images: str, ws: str, n_frames: int) -> None:
 
 def _propagation_frame_ms(ws: str) -> list:
     out = []
-    with open(os.path.join(ws, 'events.jsonl'), encoding='utf-8') as fh:
+    with open(os.path.join(ws, EVENTS_FILE), encoding='utf-8') as fh:
         for line in fh:
             env = json.loads(line)
-            if env.get('event') == 'propagation_frame':
+            if env.get('event') == PropagationFrame.NAME:
                 out.append(float(env['data']['ms']))
     return out
 
@@ -223,7 +228,7 @@ def _propagation_frame_ms(ws: str) -> list:
 def workspace_facts(ws: str, metrics: dict) -> dict:
     """O que a verificação precisa saber de uma execução (lê só o workspace e as métricas)."""
     mask_dir = os.path.join(ws, 'masks')
-    events = os.path.join(ws, 'events.jsonl')
+    events = os.path.join(ws, EVENTS_FILE)
     facts = {
         'log_on': bool(metrics['log_on']),
         'n_masks': (sum(1 for n in os.listdir(mask_dir) if n.endswith('.png'))
@@ -233,7 +238,7 @@ def workspace_facts(ws: str, metrics: dict) -> dict:
         'final_frame': int(metrics['final_frame']),
         'reset_px_removed': int(metrics['reset_px_removed']),
         'events_exists': os.path.exists(events),
-        'provenance_exists': os.path.exists(os.path.join(ws, 'provenance.json')),
+        'provenance_exists': os.path.exists(os.path.join(ws, PROVENANCE_FILE)),
         'events_lines': 0, 'events_invalid': 0,
     }
     if facts['events_exists']:

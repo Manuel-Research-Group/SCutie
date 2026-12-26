@@ -14,21 +14,19 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 
+from gui.event_log.events import SessionEnd, SessionStart  # noqa: E402
 from gui.event_log.listeners.provenance import ProvenanceTracker  # noqa: E402
-
-
-def _entries_of(tracker):
-    return {f'{f}:{o}': e for (f, o), e in tracker._entries.items()}
+from gui.event_log.session import EVENTS_FILE, PROVENANCE_FILE  # noqa: E402
 
 
 def _is_resume(env) -> bool:
     """A line that starts writing after a crash: a new session or an offline script."""
-    return isinstance(env, dict) and (env.get('event') == 'session_start'
+    return isinstance(env, dict) and (env.get('event') == SessionStart.NAME
                                       or env.get('source') == 'offline')
 
 
 def check(path: str) -> dict:
-    log_path = os.path.join(path, 'events.jsonl')
+    log_path = os.path.join(path, EVENTS_FILE)
     with open(log_path, 'r', encoding='utf-8') as fh:
         lines = fh.read().split('\n')
     while lines and not lines[-1].strip():
@@ -73,17 +71,17 @@ def check(path: str) -> dict:
             info['last'] = seq
         else:
             info['last'] += 1
-        if name == 'session_end':
+        if name == SessionEnd.NAME:
             info['ended'] = True
 
     tracker = ProvenanceTracker.from_events(lines)
-    prov_path = os.path.join(path, 'provenance.json')
+    prov_path = os.path.join(path, PROVENANCE_FILE)
     provenance_match = None
     if os.path.isfile(prov_path):
         try:
             with open(prov_path, 'r', encoding='utf-8') as fh:
                 saved = json.load(fh).get('entries')
-            provenance_match = saved == json.loads(json.dumps(_entries_of(tracker)))
+            provenance_match = saved == json.loads(json.dumps(tracker.entries_payload()))
         except (ValueError, AttributeError):
             provenance_match = False
 
@@ -107,9 +105,9 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) != 1:
         sys.exit('uso: event_log_check.py <workspace>')
-    log_path = os.path.join(argv[0], 'events.jsonl')
+    log_path = os.path.join(argv[0], EVENTS_FILE)
     if not os.path.isfile(log_path):
-        print(f'events.jsonl não encontrado: {log_path}', file=sys.stderr)
+        print(f'{EVENTS_FILE} não encontrado: {log_path}', file=sys.stderr)
         return 2
     result = check(argv[0])
     print(json.dumps(result, indent=2, ensure_ascii=False))

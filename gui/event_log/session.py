@@ -5,6 +5,10 @@ import subprocess
 import uuid
 from typing import Optional
 
+EVENTS_FILE = 'events.jsonl'
+PROVENANCE_FILE = 'provenance.json'
+LOG_FILES = (EVENTS_FILE, PROVENANCE_FILE)
+
 
 def _mask_pngs(mask_dir: str) -> list:
     """Literal listing of *.png (no glob, so [ * ? in paths are safe).
@@ -28,7 +32,7 @@ def _has_masks(workspace: str) -> bool:
 
 def should_activate(workspace: str) -> tuple:
     """Read-only decision; never creates anything. Unreadable masks/ -> (False, 'unreadable')."""
-    if os.path.isfile(os.path.join(workspace, 'events.jsonl')):
+    if os.path.isfile(os.path.join(workspace, EVENTS_FILE)):
         return True, 'continued'
     try:
         has_masks = _has_masks(workspace)
@@ -83,11 +87,17 @@ def max_mask_minus_log_s(events_path: str, mask_dir: str) -> Optional[float]:
     return round(max(masks) - os.path.getmtime(events_path), 3)
 
 
-def log_continuity(events_path: str, mask_dir: str) -> str:
-    """'new' (no log), 'gap' (a mask is newer than the log beyond the tolerance) or 'continued'."""
-    if not os.path.isfile(events_path):
+def continuity_from(events_exists: bool, offset: Optional[float]) -> str:
+    """'new' (no log), 'gap' (a mask is newer than the log beyond the tolerance) or 'continued'.
+
+    ``offset`` is ``max_mask_minus_log_s`` for the same log and mask directory.
+    """
+    if not events_exists:
         return 'new'
-    offset = max_mask_minus_log_s(events_path, mask_dir)
     if offset is not None and offset > CONTINUITY_TOLERANCE_S:
         return 'gap'
     return 'continued'
+
+
+def log_continuity(events_path: str, mask_dir: str) -> str:
+    return continuity_from(os.path.isfile(events_path), max_mask_minus_log_s(events_path, mask_dir))

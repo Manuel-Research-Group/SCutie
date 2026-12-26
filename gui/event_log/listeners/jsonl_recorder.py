@@ -2,7 +2,7 @@ import json
 from typing import Optional
 
 
-def _ends_without_newline(path: str) -> bool:
+def ends_without_newline(path: str) -> bool:
     """True when ``path`` exists, is non-empty and its last byte is not ``\\n`` (crash mid-write)."""
     try:
         with open(path, 'rb') as fh:
@@ -29,7 +29,7 @@ class JsonlRecorder:
 
     def __call__(self, envelope: dict) -> None:
         if self._fh is None:
-            repair = _ends_without_newline(self.path)
+            repair = ends_without_newline(self.path)
             self._fh = open(self.path, 'a', encoding='utf-8')
             if repair:
                 self._fh.write('\n')

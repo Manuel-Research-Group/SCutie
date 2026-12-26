@@ -15,6 +15,12 @@ from datetime import datetime
 import numpy as np
 from PIL import Image
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+
+from gui.event_log.bus import ENVELOPE_VERSION  # noqa: E402
+from gui.event_log.listeners.jsonl_recorder import ends_without_newline  # noqa: E402
+from gui.event_log.session import EVENTS_FILE  # noqa: E402
+
 
 def load(ws, name):
     p = os.path.join(ws, name)
@@ -96,14 +102,12 @@ for n, old in before.items():
             print(f'  {n} [{k}]: {o} -> {w}')
 
 # 5. auditoria: só registra se o workspace já tem log (nunca cria o arquivo)
-log_path = os.path.join(ws, 'events.jsonl')
+log_path = os.path.join(ws, EVENTS_FILE)
 if os.path.isfile(log_path):
     ids = sorted({i for pair in pairs for i in pair})
-    line = {'v': 1, 'seq': None, 'ts': datetime.now().astimezone().isoformat(timespec='milliseconds'),
+    line = {'v': ENVELOPE_VERSION, 'seq': None, 'ts': datetime.now().astimezone().isoformat(timespec='milliseconds'),
             't_mono': None, 'session': None, 'event': 'offline_edit', 'source': 'offline', 'models': {},
             'data': {'script': 'merge_objects.py', 'argv': sys.argv[1:], 'ids': ids}}
-    with open(log_path, 'rb') as f:
-        data = f.read()
-    lead = '\n' if data and not data.endswith(b'\n') else ''  # tail truncated by a crash
+    lead = '\n' if ends_without_newline(log_path) else ''  # tail truncated by a crash
     with open(log_path, 'a', encoding='utf-8') as f:
         f.write(lead + json.dumps(line, ensure_ascii=False) + '\n')
