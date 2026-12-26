@@ -54,7 +54,9 @@ from gui.event_log.events import (Event, SessionStart, SessionEnd, ModelActivate
                                   FrameCleared, ObjectFrameCleared, ObjectRemoved, Undo,
                                   PolylineVertexAdded, PolylineCleared, PolylineApplied,
                                   ExclusionPolygonApplied, MaskImported, LayerImported,
-                                  ObjectAttributeChanged)
+                                  ObjectAttributeChanged, PropagationStarted, ReferenceCommitted,
+                                  PropagationFrame, PropagationEnded, PropagationPauseRequested,
+                                  MemoryCleared, MemoryParamsChanged)
 from gui.event_log.stroke import StrokeAccumulator
 from gui.event_log.models import ModelDescriptor, describe_cutie
 from gui.event_log.session import (should_activate, new_session_id, git_info, log_continuity,
@@ -63,6 +65,28 @@ from gui.event_log.listeners.jsonl_recorder import JsonlRecorder
 from gui.event_log.listeners.provenance import ProvenanceTracker
 
 log = logging.getLogger()
+
+
+def _store_tokens(store) -> tuple:
+    """(perm, non_perm) tokens of bucket 0, as the gauges read them.
+
+    ``perm_end_pt`` is a defaultdict in Cutie: checked first so the read never inserts a key.
+    """
+    perm = int(store.perm_size(0)) if 0 in store.perm_end_pt else 0
+    return perm, int(store.size(0)) - perm
+
+
+def _overwrote(info: dict) -> bool:
+    """A propagated frame changed the object's mask (no IoU: only if it erased it)."""
+    if info['iou'] is None:
+        return bool(info['area_before']) and info['area_after'] == 0
+    return info['iou'] < 1
+
+
+def _propagation_end_reason(pause_requested: bool, exit_reason: str) -> str:
+    """A pause press wins over whichever break (or loader end) closed the loop."""
+    return 'user_paused' if pause_requested else exit_reason
+
 
 class MainController():
 
@@ -80,6 +104,11 @@ class MainController():
         self._event_click_via = 'direct'  # 'bbox_center' while on_bbox_complete clicks; log only
         self._event_stroke: Optional[StrokeAccumulator] = None  # open brush stroke; log only
         self._event_removed_at: Optional[float] = None  # monotonic time of last removal; log only
+        self._event_run: Optional[dict] = None  # current propagation run; log only
+        self._event_run_n = 0  # propagation runs started this session; log only
+        self._event_trigger: Optional[str] = None  # handler that started the next run; log only
+        self._event_pause_requested = False  # pause pressed during the current run; log only
+        self._event_memory_params: Optional[dict] = None  # last logged memory params; log only
 
         # setting up the workspace
         if cfg["workspace"] is None:
@@ -404,6 +433,101 @@ class MainController():
             self._emit(ObjectAttributeChanged(obj=int(self.curr_object), field=field,
                                               old=old, new=new))
 
+    # ---- propagation and memory (call via _log / _log_capture) ----
+    def _propagation_pause_requested(self, key: str) -> None:
+        run = self._event_run
+        self._event_pause_requested = True
+        self._emit(PropagationPauseRequested(run_id=run['run_id'] if run else None, key=key))
+
+    def _perm_tokens(self) -> Optional[int]:
+        try:
+            return _store_tokens(self.processor.memory.work_mem)[0]
+        except Exception:
+            return None
+
+    def _memory_tokens(self) -> dict:
+        out = {'perm': None, 'work': None, 'long': None}
+        try:
+            out['perm'], out['work'] = _store_tokens(self.processor.memory.work_mem)
+        except Exception:
+            pass
+        try:
+            out['long'] = _store_tokens(self.processor.memory.long_mem)[1]
+        except Exception:
+            pass
+        return out
+
+    def _propagation_flags(self) -> dict:
+        """Same conditions as on_propagate's sensory clear and InferenceCore recreation."""
+        return {'sensory_cleared': bool(self.curr_ti == 0),
+                'processor_recreated': bool(self._last_propagation_num_objects != self.num_objects)}
+
+    def _propagation_started(self, flags: dict) -> None:
+        self._event_run = None  # a failure below must not leave the previous run's id
+        self._event_run_n += 1
+        single = self.single_object_propagation
+        active = [int(o) for o in self.active_prop_objects.tolist() if int(o) != 0]
+        run = {'run_id': f'{self.bus.session_id[:8]}-{self._event_run_n}',
+               't0': time.perf_counter(), 'active': active,
+               'objects': [int(single)] if single is not None else active,
+               'perm_before': self._perm_tokens()}
+        trigger = self._event_trigger or 'other'
+        self._event_trigger = None
+        self._event_pause_requested = False
+        self._event_run = run
+        self._emit(PropagationStarted(
+            run_id=run['run_id'], start_frame=int(self.curr_ti),
+            direction=str(self.propagate_direction), mode='single' if single is not None else 'all',
+            single_obj=int(single) if single is not None else None, active_objects=active,
+            polyline_objects=sorted(int(o) for o, v in self.negative_anchors.items() if v),
+            trigger=trigger, **flags))
+
+    def _reference_committed(self, perm_before: Optional[int], objects: list,
+                             implicit: bool) -> None:
+        self._emit(ReferenceCommitted(
+            frame=int(self.curr_ti), objects=[int(o) for o in objects],
+            perm_tokens_before=perm_before, perm_tokens_after=self._perm_tokens(),
+            implicit=implicit, source='auto' if implicit else 'user'))
+
+    def _propagation_frame_record(self, idx: int, before, preserved_px: int, conflict_px: int,
+                                  t0: Optional[float]) -> None:
+        """One propagated frame: ``before`` is the mask the loop loaded from disk (or None)."""
+        run = self._event_run
+        frame = int(self.curr_ti)
+        changes = measure.object_changes(before, self.curr_mask, run['objects'])
+        overwrote = [o for o, info in changes.items()
+                     if self.provenance is not None and _overwrote(info)
+                     and self.provenance.is_manually_edited(frame, o)]
+        self._emit(PropagationFrame(
+            run_id=run['run_id'], frame=frame, idx=int(idx),
+            objects={str(o): info for o, info in changes.items()},
+            preserved_px=int(preserved_px), conflict_px=int(conflict_px),
+            overwrote_corrected=overwrote,
+            ms=round((time.perf_counter() - t0) * 1000, 3) if t0 is not None else None))
+
+    def _propagation_ended(self, n_frames: int, exit_reason: str) -> None:
+        run = self._event_run or {}
+        t0 = run.get('t0')
+        reason = _propagation_end_reason(self._event_pause_requested, exit_reason)
+        self._event_run = None
+        self._event_pause_requested = False
+        self._emit(PropagationEnded(
+            run_id=run.get('run_id'), end_frame=int(self.curr_ti), n_frames=int(n_frames),
+            duration_s=round(time.perf_counter() - t0, 3) if t0 is not None else None,
+            reason=reason))
+
+    def _memory_params(self) -> dict:
+        lt = self.cfg['long_term']
+        raw = {'min_mem_frames': lt['min_mem_frames'], 'max_mem_frames': lt['max_mem_frames'],
+               'max_num_tokens': lt['max_num_tokens'], 'mem_every': self.cfg['mem_every']}
+        return {k: int(v) if v is not None else None for k, v in raw.items()}
+
+    def _memory_params_changed(self) -> None:
+        params = self._memory_params()
+        if params != self._event_memory_params:
+            self._event_memory_params = params
+            self._emit(MemoryParamsChanged(params=params))
+
     def _init_event_log(self) -> None:
         """Activate the event log if allowed; otherwise leave the workspace untouched."""
         try:
@@ -454,6 +578,7 @@ class MainController():
         for d in descriptors:
             self._emit(ModelActivated(role=d.role, descriptor=d.to_dict(), cause='startup'))
         self._log(lambda: self._mask_first_seen(self.curr_ti, self.curr_mask))
+        self._event_memory_params = self._log_capture(self._memory_params)
         self._log(self._connect_app_signals)
 
     def _connect_app_signals(self) -> None:
@@ -1689,27 +1814,32 @@ class MainController():
     def on_forward_propagation(self):
         if self.propagating:
             # acts as a pause button
+            self._log(lambda: self._propagation_pause_requested('on_forward_propagation'))
             self.propagating = False
             self.propagate_direction = 'none'
         else:
             self.propagate_fn = self.on_next_frame
             self.gui.forward_propagation_start()
             self.propagate_direction = 'forward'
+            self._event_trigger = 'forward'
             self.on_propagate()
 
     def on_backward_propagation(self):
         if self.propagating:
             # acts as a pause button
+            self._log(lambda: self._propagation_pause_requested('on_backward_propagation'))
             self.propagating = False
             self.propagate_direction = 'none'
         else:
             self.propagate_fn = self.on_prev_frame
             self.gui.backward_propagation_start()
             self.propagate_direction = 'backward'
+            self._event_trigger = 'backward'
             self.on_propagate()
 
     def on_propagate_forward_selected(self):
         if self.propagating:
+            self._log(lambda: self._propagation_pause_requested('on_propagate_forward_selected'))
             self.propagating = False
             self.propagate_direction = 'none'
             return
@@ -1727,6 +1857,7 @@ class MainController():
         self.gui.forward_propagation_start()
         self.propagate_direction = 'forward'
         self.gui.text(f'Propagating object {self.curr_object} forward from t={self.curr_ti}.')
+        self._event_trigger = 'forward_selected'
         self.on_propagate()
 
     def on_pause(self):
@@ -1752,6 +1883,7 @@ class MainController():
             # --- Gerenciamento Inteligente de Memória ---
             if not hasattr(self, '_last_propagation_num_objects'):
                 self._last_propagation_num_objects = self.num_objects
+            event_flags = self._log_capture(self._propagation_flags)
             
             # Sempre limpa no frame 0 (início do vídeo)
             if self.curr_ti == 0:
@@ -1791,6 +1923,7 @@ class MainController():
             self.active_prop_objects = torch.unique(idx_mask_torch).to(torch.long)
             self.is_active_lut = torch.zeros(self.num_objects + 1, dtype=torch.bool, device=self.device)
             self.is_active_lut[self.active_prop_objects] = True
+            self._log(lambda: self._propagation_started(event_flags))
             
             print(f"DEBUG: idx_mask unique values: {torch.unique(idx_mask_torch)}")
             print(f"DEBUG: Passando object_ids: {all_object_ids}")
@@ -1802,6 +1935,8 @@ class MainController():
                 idx_mask=True,
                 force_permanent=True
             )
+            self._log(lambda: self._reference_committed(
+                self._event_run['perm_before'], self._event_run['active'], implicit=True))
             
             print(f"DEBUG: Após primeiro step(), curr_prob.shape = {self.curr_prob.shape}")
             
@@ -1823,11 +1958,13 @@ class MainController():
 
             # --- LOOP DE PROPAGAÇÃO ---
             frame_count = 0
+            event_exit = 'loader_exhausted'
             for data in loader:
                 if not self.propagating:
                     break
                 
                 frame_count += 1
+                event_t0 = self._log_capture(time.perf_counter)
                 self.curr_image_np, self.curr_image_torch = data
                 self.curr_image_torch = self.curr_image_torch.to(self.device, non_blocking=True)
                 self.propagate_fn()
@@ -1986,6 +2123,12 @@ class MainController():
                                 break
                 # -------------------
 
+                self._log(lambda: self._propagation_frame_record(
+                    frame_count, existing_mask_np,
+                    *((untracked_mask.sum(), conflict_mask.sum())
+                      if self.single_object_propagation is None and existing_mask_np is not None
+                      else (0, 0)),
+                    event_t0))
                 self.save_current_mask()
                 self.show_current_frame(fast=True)
                 self.update_memory_gauges()
@@ -1996,12 +2139,15 @@ class MainController():
                     self.gui.text(f"Paused for new object {self.num_objects}.")
                     self.hit_number_key(self.num_objects, origin='auto')
                     print(f"DEBUG: Propagação pausada no frame {self.curr_ti}")
+                    event_exit = 'yolo_new_object'
                     break
 
                 if self.curr_ti == 0 or self.curr_ti == self.T - 1:
                     print(f"DEBUG: Fim do vídeo alcançado (curr_ti={self.curr_ti})")
+                    event_exit = 'video_boundary'
                     break
 
+            self._log(lambda: self._propagation_ended(frame_count, event_exit))
             print(f"=== DEBUG: Fim on_propagate ===\n")
 
             if self.single_object_propagation is not None:
@@ -2351,11 +2497,14 @@ class MainController():
                 self.device, non_blocking=True)
 
             self.gui.text(f'Permanent memory saved at {self.curr_ti}.')
+            event_commit = self._log_capture(
+                lambda: (self._perm_tokens(), sorted(measure.areas(self.curr_mask))))
             
             self.curr_prob = self.processor.step(self.curr_image_torch,
                                                  self.curr_prob[1:], # <--- [1:] AQUI TAMBÉM
                                                  idx_mask=False,
                                                  force_permanent=True)
+            self._log(lambda: self._reference_committed(*event_commit, implicit=False))
             self.update_memory_gauges()
             self.update_gpu_gauges()
 
@@ -2792,8 +2941,10 @@ class MainController():
             self.processor.update_config(self.cfg)
             self._log(lambda: self._refresh_model(describe_cutie(self.cfg, str(self.device)),
                                                   'memory_params'))
+            self._log(self._memory_params_changed)
 
     def on_clear_memory(self):
+        event_tokens = self._log_capture(self._memory_tokens)
         self.processor.clear_memory()
         if 'cuda' in self.device:
             torch.cuda.empty_cache()
@@ -2802,8 +2953,10 @@ class MainController():
         self.processor.update_config(self.cfg)
         self.update_gpu_gauges()
         self.update_memory_gauges()
+        self._log(lambda: self._emit(MemoryCleared(kind='all', tokens_before=event_tokens)))
 
     def on_clear_non_permanent_memory(self):
+        event_tokens = self._log_capture(self._memory_tokens)
         self.processor.clear_non_permanent_memory()
         if 'cuda' in self.device:
             torch.cuda.empty_cache()
@@ -2812,6 +2965,8 @@ class MainController():
         self.processor.update_config(self.cfg)
         self.update_gpu_gauges()
         self.update_memory_gauges()
+        self._log(lambda: self._emit(
+            MemoryCleared(kind='non_permanent', tokens_before=event_tokens)))
 
     def on_import_mask(self):
         file_name = self.gui.open_file('Mask')

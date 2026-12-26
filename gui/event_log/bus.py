@@ -32,6 +32,10 @@ class EventBus:
         self._error_reported = False
         self.active = True
 
+    @property
+    def session_id(self) -> Optional[str]:
+        return self._session
+
     def stop(self) -> None:
         self.active = False
 

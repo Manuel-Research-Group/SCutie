@@ -290,3 +290,75 @@ class ObjectAttributeChanged(Event):
     field: str  # label | model | size | reference | inverted
     old: object
     new: object
+
+
+@dataclass(kw_only=True)
+class PropagationStarted(Event):
+    """Start branch of a propagation run (pause presses emit PropagationPauseRequested)."""
+    NAME: ClassVar[str] = 'propagation_started'
+    run_id: str
+    start_frame: int
+    direction: str  # forward | backward
+    mode: str  # all | single
+    single_obj: Optional[int]
+    active_objects: list
+    polyline_objects: list
+    processor_recreated: bool
+    sensory_cleared: bool
+    trigger: str  # forward | backward | forward_selected | other
+
+
+@dataclass(kw_only=True)
+class ReferenceCommitted(Event):
+    """Frame stored in permanent memory: implicit at run start (auto) or key C (user)."""
+    NAME: ClassVar[str] = 'reference_committed'
+    frame: int
+    objects: list
+    perm_tokens_before: Optional[int]
+    perm_tokens_after: Optional[int]
+    implicit: bool
+
+
+@dataclass(kw_only=True)
+class PropagationFrame(Event):
+    NAME: ClassVar[str] = 'propagation_frame'
+    source: str = 'auto'
+    run_id: Optional[str]
+    frame: int
+    idx: int  # 1-based iteration within the run
+    objects: dict  # {"<obj>": {area_before, area_after, iou}}; before = mask on disk
+    preserved_px: int
+    conflict_px: int
+    overwrote_corrected: list
+    ms: float
+
+
+@dataclass(kw_only=True)
+class PropagationEnded(Event):
+    NAME: ClassVar[str] = 'propagation_ended'
+    source: str = 'auto'
+    run_id: Optional[str]
+    end_frame: int
+    n_frames: int
+    duration_s: Optional[float]
+    reason: str  # user_paused | yolo_new_object | video_boundary | loader_exhausted
+
+
+@dataclass(kw_only=True)
+class PropagationPauseRequested(Event):
+    NAME: ClassVar[str] = 'propagation_pause_requested'
+    run_id: Optional[str]
+    key: str  # handler that received the press
+
+
+@dataclass(kw_only=True)
+class MemoryCleared(Event):
+    NAME: ClassVar[str] = 'memory_cleared'
+    kind: str  # all | non_permanent
+    tokens_before: dict  # {perm, work, long}; None where unavailable
+
+
+@dataclass(kw_only=True)
+class MemoryParamsChanged(Event):
+    NAME: ClassVar[str] = 'memory_params_changed'
+    params: dict

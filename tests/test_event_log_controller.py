@@ -21,8 +21,9 @@ def _snapshot(root):
 class _FakeController:
     """Only the fields _init_event_log / on_app_closing read (pattern of test_clicks_persistence)."""
 
-    _METHODS = ('_init_event_log', 'on_app_closing', '_log', '_emit', '_refresh_model',
-                '_env_info', '_on_app_state_changed', '_connect_app_signals')
+    _METHODS = ('_init_event_log', 'on_app_closing', '_log', '_log_capture', '_emit',
+                '_refresh_model', '_env_info', '_on_app_state_changed', '_connect_app_signals',
+                '_memory_params')
 
     def __getattr__(self, name):
         if name in self._METHODS:
@@ -31,7 +32,9 @@ class _FakeController:
 
     def __init__(self, ws, weights):
         self.cfg = {'workspace': str(ws), 'event_log': True, 'weights': str(weights),
-                    'amp': True, 'mem_every': 5}
+                    'amp': True, 'mem_every': 5,
+                    'long_term': {'min_mem_frames': 5, 'max_mem_frames': 10,
+                                  'max_num_tokens': 10000}}
         self.device = 'cpu'
         self.gui = MagicMock()
         self.res_man = SimpleNamespace(mask_dir=str(ws / 'masks'))
