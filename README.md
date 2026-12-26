@@ -235,3 +235,30 @@ Depois do publish, ainda no Colmap, ligue a reconstrução (`sparse`/`dense`):
 ```bash
 cd ../Colmap && make clone-recon-data src=iph_solo_superior_ds15 dest=<name>
 ```
+## Event log (registro de anotação)
+
+O SCutie grava um registro de auditoria da anotação em `workspaces/<nome>/events.jsonl` (uma
+linha JSON por evento, só acrescentada, nunca reescrita) e o estado de proveniência por
+quadro/objeto em `workspaces/<nome>/provenance.json`. O registro só lê o estado da ferramenta:
+máscaras, `clicks.json` e os demais arquivos saem iguais com ele ligado ou desligado.
+
+- **Quando liga:** só em workspace novo (`masks/` ausente ou vazia) ou que já tenha
+  `events.jsonl`. Num workspace que já tem máscaras e não tem log nada é criado: a ferramenta
+  avisa uma vez na barra de mensagens e segue normalmente. Os workspaces existentes nunca são
+  escritos pelo log.
+- **Desligar:** `event_log: False` em `cutie/config/gui_config.yaml`.
+- **Conferir um log:** `python scripts/event_log_check.py workspaces/<nome>`. Imprime as
+  contagens por evento, as sessões sem `session_end`, a cauda truncada, as falhas de `seq` e se
+  `provenance.json` bate com o log. Sai com 1 se houver falha de `seq` ou JSON inválido fora da
+  última linha.
+- **Paridade ligado × desligado:** no env do GUI, rode
+
+  ```bash
+  QT_QPA_PLATFORM=offscreen python scripts/event_log_parity.py --images <pasta com quadros> --out <pasta temporária>
+  ```
+
+  O script copia os quadros para três workspaces novos (`off_a`, `off_b`, `on`) e roda neles a
+  mesma sessão (cliques, pincel, propagação, reset, troca de quadro), cada uma num processo
+  próprio. Depois compara byte a byte todos os arquivos, menos `events.jsonl` e
+  `provenance.json`, e mostra o custo do log. A pasta de origem só é lida. Esperado:
+  `off_a vs on: 0 diffs`.
