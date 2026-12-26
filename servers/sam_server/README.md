@@ -60,6 +60,8 @@ These follow SAM's own interactive protocol.
 **Model AI → Propagation → SAM 3 (server)** replaces Cutie with the video tracker inside `sam3.pt`. The same server and weights handle clicks and propagation. SAM 2.1 is click-only here.
 
 - Reference frames work like Cutie's permanent memory: the frame where a propagation starts, plus every committed frame. Each run uses the 8 nearest. Changing the propagator empties the memory.
+- An object missing from a reference frame is treated as unknown there, not as absent, so an object annotated later is not erased near older references. SAM still decides on its own when an object leaves the scene.
+- An object missing from the frame where a run starts stays out until the run reaches a reference that has it. To stop an object, erase it on a frame and propagate from that frame.
 - Frames are streamed one by one, so video length does not affect memory use.
 - Output is a hard label map, so saved soft masks contain only 0 or 255.
 - Cutie's memory settings and gauges do not apply.
