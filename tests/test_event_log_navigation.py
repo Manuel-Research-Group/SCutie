@@ -93,7 +93,7 @@ class _Fake:
                 '_close_brush_stroke', '_end_click_session', 'on_app_closing', 'hit_number_key',
                 'set_vis_mode', 'on_configure_scale', 'on_fps_dial_change',
                 'on_bitrate_dial_change', 'on_set_save_visualization_mode',
-                'on_save_soft_mask_toggle', 'compute_point_tracks', 'on_remove_object_all_frames',
+                'on_save_soft_mask_toggle', 'on_remove_object_all_frames',
                 '_removal_before', '_object_removed', '_undo_logged', 'on_undo_delete',
                 '_set_frame_via', '_setting_changed', '_deprecated', '_flush_brush_size')
 
@@ -290,23 +290,6 @@ def test_vis_and_settings_changed_only_on_change():
                               'new': 'Always'}),
         ('settings_changed', {'field': 'save_soft_mask', 'old': False, 'new': True})]
     assert c.vis_mode == 'fade' and c.scale_factor == 2.5 and c.output_fps == 24
-
-
-def test_cotracker_logged_only_with_anchors():
-    c = _Fake()
-    c.negative_anchors = {}
-    c.compute_point_tracks()
-    c.negative_anchors = {3: []}
-    c.length = 0
-    c.res_man = MagicMock()
-    c.device = 'cpu'
-    c.compute_point_tracks()
-    c.negative_anchors = {3: [], 4: [(0, 1.0, 2.0)]}
-    c.cotracker = MagicMock(return_value=(MagicMock(), MagicMock()))
-    c.compute_point_tracks()
-    assert _data(c) == [('deprecated_feature_used', {'feature': 'cotracker', 'action': 'track',
-                                                     'frame': None, 'obj': None})]
-    assert c.events[0]['source'] == 'auto'
 
 
 # ------------------------------------------------------------------ removal / undo failures

@@ -330,18 +330,15 @@ class GUI(QWidget):
             self.selection_action_group.addAction(act)
         self.addAction(self.act_sel_bbox)
 
-        # Model selection: RITM is fixed, the actions stay for the controller's sake.
-        self.model_action_group = QActionGroup(self)
-        self.model_action_group.setExclusive(True)
-        self.act_ritm = QAction("RITM (local)", self)
-        self.act_ritm.setCheckable(True)
+        # Click model: RITM in-process, SAM models through servers/sam_server (Model AI menu)
+        self.model_actions = self._exclusive_actions(
+            {'RITM': "RITM (local)", 'SAM3': "SAM 3 (server)", 'SAM2.1': "SAM 2.1 (server)"},
+            controller.set_segmentation_model)
+        self.propagator_actions = self._exclusive_actions(
+            {'Cutie': "Cutie (local)", 'SAM3': "SAM 3 (server)"}, controller.set_propagator)
+        self.propagator_actions['Cutie'].setChecked(True)
+        self.act_ritm = self.model_actions['RITM']
         self.act_ritm.setChecked(True)
-        self.act_ritm.triggered.connect(lambda: controller.set_segmentation_model('RITM'))
-        self.act_sam2 = QAction("SAM2 (API)", self)
-        self.act_sam2.setCheckable(True)
-        self.act_sam2.triggered.connect(lambda: controller.set_segmentation_model('SAM2'))
-        self.model_action_group.addAction(self.act_ritm)
-        self.model_action_group.addAction(self.act_sam2)
 
         self.act_configure_scale = QAction("Configure scale…", self)
         self.act_configure_scale.triggered.connect(controller.on_configure_scale)
@@ -619,6 +616,17 @@ class GUI(QWidget):
         for act in (self.act_sel_click, self.act_sel_brush, self.act_sel_eraser):
             self.menu_tools.addAction(act)
 
+        self.menu_model = self.menu_bar.addMenu("Model AI")
+        self.menu_model.addSection("Click segmentation")
+        self.menu_model.addActions(list(self.model_actions.values()))
+        self.menu_model.addSection("Propagation")
+        self.menu_model.addActions(list(self.propagator_actions.values()))
+        self.menu_model.addSeparator()
+        self.menu_model.addAction("SAM server settings…").triggered.connect(
+            lambda: self.open_settings("SAM server"))
+        self.menu_model.addAction("Stop SAM server").triggered.connect(
+            controller.stop_sam_server)
+
         self.menu_export = self.menu_bar.addMenu("Export")
         self.menu_export.addAction("Binary masks…").triggered.connect(
             self.export_binary_button.click)
@@ -891,10 +899,64 @@ class GUI(QWidget):
 
         resources_page, _ = page(self.gpu_mem_gauge_layout, self.torch_mem_gauge_layout)
 
+        sam_page, _ = page(self._build_sam_server_form(controller))
+
         self.settings_dialog = SettingsDialog(self, [("Memory (Cutie)", memory_page),
                                                      ("Export", export_page),
                                                      ("Workspace", workspace_page),
-                                                     ("Resources (GPU)", resources_page)])
+                                                     ("Resources (GPU)", resources_page),
+                                                     ("SAM server", sam_page)])
+
+    def _build_sam_server_form(self, controller):
+        settings = controller.sam_settings
+        form = QFormLayout()
+        env_edit = QLineEdit(settings.env)
+        env_edit.setToolTip("Conda env with sam3 / sam2 installed (servers/sam_server/"
+                            "environment.yml)")
+        env_edit.editingFinished.connect(
+            lambda: controller.update_sam_settings(env=env_edit.text().strip()))
+        port_spin = QSpinBox()
+        port_spin.setRange(1024, 65535)
+        port_spin.setValue(settings.port)
+        port_spin.editingFinished.connect(
+            lambda: controller.update_sam_settings(port=port_spin.value()))
+        autostart = QCheckBox("Start the server when a SAM model is picked")
+        autostart.setChecked(settings.autostart)
+        autostart.toggled.connect(lambda on: controller.update_sam_settings(autostart=on))
+        sam3_edit = QLineEdit(settings.sam3_checkpoint)
+        sam3_edit.setPlaceholderText("empty = Hugging Face facebook/sam3 (cached)")
+        sam3_edit.editingFinished.connect(
+            lambda: controller.update_sam_settings(sam3_checkpoint=sam3_edit.text().strip()))
+        sam2_edit = QLineEdit(settings.sam2_checkpoint)
+        sam2_edit.editingFinished.connect(
+            lambda: controller.update_sam_settings(sam2_checkpoint=sam2_edit.text().strip()))
+        log_label = QLabel(controller.sam_server.log_path)
+        log_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        form.addRow("Conda env", env_edit)
+        form.addRow("Port", port_spin)
+        form.addRow("", autostart)
+        form.addRow("SAM 3 weights", sam3_edit)
+        form.addRow("SAM 2.1 weights", sam2_edit)
+        form.addRow("Server log", log_label)
+        return form
+
+    def _exclusive_actions(self, texts: dict, callback) -> dict:
+        group = QActionGroup(self)
+        actions = {}
+        for key, text in texts.items():
+            act = actions[key] = group.addAction(text)
+            act.setCheckable(True)
+            act.setData(text)
+            act.triggered.connect(lambda _=False, k=key: callback(k))
+        return actions
+
+    def sync_model_menu(self, clicker: str, propagator: str, starting: dict):
+        """Check the active models; ``starting`` maps a role to the choice being started."""
+        for role, active, actions in (('clicker', clicker, self.model_actions),
+                                      ('propagator', propagator, self.propagator_actions)):
+            for key, act in actions.items():
+                act.setText(act.data() + (" — starting…" if key == starting.get(role) else ""))
+                act.setChecked(key == active)
 
     def _build_shortcuts(self, controller):
         QShortcut(QKeySequence(Qt.Key.Key_BracketLeft), self).activated.connect(

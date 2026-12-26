@@ -81,7 +81,10 @@ def check(path: str) -> dict:
         try:
             with open(prov_path, 'r', encoding='utf-8') as fh:
                 saved = json.load(fh).get('entries')
-            provenance_match = saved == json.loads(json.dumps(tracker.entries_payload()))
+            rebuilt = json.loads(json.dumps(tracker.entries_payload()))
+            # files saved before 2026-12-26 have no 'model'; that alone is not a mismatch
+            saved = {k: {'model': rebuilt.get(k, {}).get('model'), **v} for k, v in saved.items()}
+            provenance_match = saved == rebuilt
         except (ValueError, AttributeError):
             provenance_match = False
 

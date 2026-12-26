@@ -144,20 +144,17 @@ O "Cérebro" que mantém o estado da sessão.
 
 
 
-### Interface API Remota (SAM2)
+### Servidor de clique SAM (SAM 3 / SAM 2.1)
 
-* **Request:** Multipart/Form-data ou JSON.
-* Campos: `image` (JPEG bytes), `points` (JSON list), `labels` (JSON list), `bbox` (JSON list), `frame_idx`, `obj_id`.
-
-
-* **Response:** JSON `{ "mask_base64": "..." }`.
+* Código em `servers/sam_server/` (env `sam3`, separado da GUI); cliente em `gui/sam_click_controller.py`.
+* Contrato e semântica: `servers/sam_server/README.md`. Subir com `make sam-server MODEL=sam3`.
 
 ---
 
 ## 4. Pontos de Atenção para Debug
 
-1. **Dependência de API Externa:**
-* O arquivo `context/remote_sam_controller.py` tem hardcoded a URL `http://localhost:7263`. Se o serviço SAM2 não estiver rodando nessa porta exata, o pipeline falhará silenciosamente ou retornará erro de conexão.
+1. **Servidor SAM:**
+* A URL vem da seção `sam_server` do `gui_config.yaml` (porta padrão 7263). Sem servidor, o menu SAM avisa e a GUI continua no RITM; falhas de clique levantam `SamServerError`.
 
 
 2. **Discrepância de Estado (Sync):**
@@ -165,6 +162,7 @@ O "Cérebro" que mantém o estado da sessão.
 
 
 3. **Gerenciamento de Memória Dinâmico:**
+* O propagador é escolhido em **Model AI → Propagation**: Cutie (`InferenceCore`) ou SAM 3 (`gui/sam_propagator.py`, mesma interface `step()`, via `servers/sam_server`).
 * O `MainController` recria o `InferenceCore` (`self.processor`) quando o número de objetos muda (expansão dinâmica). Isso é um ponto crítico de falha se a memória da GPU estiver fragmentada.
 
 

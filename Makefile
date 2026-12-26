@@ -166,3 +166,13 @@ start:
 	@eval "$$(conda shell.bash hook)" && \
 	conda activate cutie-with-point-negative-point-tracking && \
 	QT_QPA_PLATFORM=xcb python3 interactive_demo.py --workspace workspaces/$(workspace)
+# --- SAM click server (runs in its own conda env, see servers/sam_server/README.md) ---
+SAM_ENV ?= sam3
+MODEL ?= sam3
+SAM_PORT ?= 7263
+.PHONY: sam-server sam-server-test
+sam-server:
+	conda run --no-capture-output -n $(SAM_ENV) python -m servers.sam_server --model $(MODEL) --port $(SAM_PORT) $(if $(CKPT),--checkpoint $(CKPT),)
+
+sam-server-test:
+	conda run -n $(SAM_ENV) python -m pytest --confcutdir=servers -q servers/sam_server/tests

@@ -11,11 +11,13 @@ vis_endpoint: vis
 amp: True
 weights: weights/cutie-base-mega.pth
 ritm_weights: weights/coco_lvis_h18_itermask.pth
-#sam2_weights: gui/sam2/checkpoints/sam2.1_hiera_large.pt
-#sam2_config: gui/sam2/sam2/configs/sam2.1/sam2.1_hiera_l.yaml
-#sam2_model_name: "facebook/sam2-hiera-large"
-sam2_weights: "gui/sam2/checkpoints/sam2.1_hiera_large.pt"
-sam2_config: "gui/sam2/sam2/configs/sam2.1/sam2.1_hiera_l.yaml"
+# SAM click server (servers/sam_server); also editable in Environment settings -> SAM server
+sam_server:
+  env: sam3            # conda env that runs the server
+  port: 7263
+  autostart: True      # start the server when a SAM model is picked in Model AI
+  sam3_checkpoint: ""  # empty = Hugging Face facebook/sam3 (cached after first download)
+  sam2_checkpoint: gui/sam2/checkpoints/sam2.1_hiera_large.pt
 
 # All "size" parameters represent the length of the shorter edge
 # maximum internal processing size; reducing this speeds up processing

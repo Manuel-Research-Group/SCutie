@@ -25,14 +25,15 @@ from gui.interactive_utils import *
 from gui.resource_manager import ResourceManager
 from gui.gui import GUI
 from gui.click_controller import ClickController
-#from gui.sam2_click_controller import SAM2ClickController
 from gui.reader import PropagationReader, get_data_loader
 from gui.exporter import convert_frames_to_video, convert_mask_to_binary
-from gui.remote_sam_controller import RemoteSAMController
+from gui.sam_click_controller import SAMClickController, SamServerError
+from gui.sam_propagator import SamPropagator
+from gui.sam_server_manager import (MODELS as SAM_MODELS, SamServerManager, SamServerSettings,
+                                    expected_name)
 
 from cutie.utils.download_models import download_models_if_needed
 
-from cotracker.predictor import CoTrackerPredictor
 
 import shutil
 import sys
@@ -88,6 +89,9 @@ def _overwrote(info: dict) -> bool:
 def _propagation_end_reason(pause_requested: bool, exit_reason: str) -> str:
     """A pause press wins over whichever break (or loader end) closed the loop."""
     return 'user_paused' if pause_requested else exit_reason
+
+
+SAM_START_TIMEOUT_S = 300
 
 
 class MainController():
@@ -252,8 +256,6 @@ class MainController():
         # Dict[obj_id, List[Tuple[frame_idx, x, y]]]
         # Cada objeto possui sua própria cerca de contenção independente.
         self.negative_anchors: Dict[int, list] = {}
-        self.tracked_points: Dict[int, torch.Tensor] = {}    # {obj_id: Tensor[T, N, 2]}
-        self.tracked_visibility: Dict[int, torch.Tensor] = {} # {obj_id: Tensor[T, N]}
 
         self.gui.showMaximized()
         self.gui.text('Initialized.')
@@ -518,7 +520,8 @@ class MainController():
     def _propagation_flags(self) -> dict:
         """Same conditions as on_propagate's sensory clear and InferenceCore recreation."""
         return {'sensory_cleared': bool(self.curr_ti == 0),
-                'processor_recreated': bool(self._last_propagation_num_objects != self.num_objects)}
+                'processor_recreated': bool(self.active_propagator == 'Cutie' and
+                                            self._last_propagation_num_objects != self.num_objects)}
 
     def _propagation_started(self, flags: dict) -> None:
         self._event_run = None  # a failure below must not leave the previous run's id
@@ -680,6 +683,11 @@ class MainController():
 
     def on_app_closing(self, reason: str) -> None:
         """Window close / aboutToQuit (whichever first): one session_end, then persist."""
+        try:  # a SAM server we started must not outlive the GUI
+            self._cancel_sam_start()
+            self.sam_server.stop()
+        except Exception as e:  # noqa: BLE001 - closing must go on
+            print(f'SAM server stop failed: {e}', file=sys.stderr)
         if not self.bus.active:
             return
         # pending audit state first, each step on its own (a failure must not skip the others)
@@ -698,8 +706,7 @@ class MainController():
     def _build_barrier_mask(
         self,
         obj_id: int,
-        frame_idx: int,
-        use_tracked: bool = False
+        frame_idx: int
     ) -> torch.Tensor | None:
         """
         Constrói uma máscara booleana (H, W) na GPU representando a polyline
@@ -710,35 +717,12 @@ class MainController():
         Args:
             obj_id:       ID do objeto cujas âncoras serão usadas.
             frame_idx:    Índice do frame a ser avaliado.
-            use_tracked:  Se True, usa os pontos rastreados pelo Co-Tracker
-                        (para uso durante a propagação). Se False, usa as
-                        âncoras estáticas originais (para marcação estática).
         """
         points_xy: list[tuple[int, int]] = []
 
-        if use_tracked and obj_id in self.tracked_points:
-            # --- Fonte: Co-Tracker (propagação) ---
-            tracks = self.tracked_points[obj_id]     # [T, N, 2]
-            visibility = self.tracked_visibility[obj_id]  # [T, N]
-
-            if frame_idx >= tracks.shape[0]:
-                return None
-
-            pts_t = tracks[frame_idx]    # [N, 2]
-            vis_t = visibility[frame_idx]  # [N]
-
-            for i in range(pts_t.shape[0]):
-                if vis_t[i].item():  # Ignora pontos ocluídos (drift tolerance)
-                    x = int(pts_t[i, 0].item())
-                    y = int(pts_t[i, 1].item())
-                    if 0 <= x < self.w and 0 <= y < self.h:
-                        points_xy.append((x, y))
-        else:
-            # --- Fonte: Âncoras estáticas (marcação interativa) ---
-            anchors = self.negative_anchors.get(obj_id, [])
-            for (t, x, y) in anchors:
-                if t == frame_idx:
-                    points_xy.append((int(x), int(y)))
+        for (t, x, y) in self.negative_anchors.get(obj_id, []):
+            if t == frame_idx:
+                points_xy.append((int(x), int(y)))
 
         if len(points_xy) < 2:
             # Com menos de 2 pontos não há linha — sem barreira.
@@ -746,7 +730,6 @@ class MainController():
 
         # Desenha a polyline em uma máscara numpy (CPU) usando OpenCV.
         # isClosed=False: parede aberta (fence), não fecha o polígono.
-        # thickness=2: minimiza dano por drift do rastreador.
         barrier_np = np.zeros((self.h, self.w), dtype=np.uint8)
         pts_array = np.array(points_xy, dtype=np.int32).reshape((-1, 1, 2))
         cv2.polylines(barrier_np, [pts_array], isClosed=False, color=1, thickness=2)
@@ -759,8 +742,7 @@ class MainController():
         self,
         prob: torch.Tensor,
         obj_id: int,
-        frame_idx: int,
-        use_tracked: bool = False
+        frame_idx: int
     ) -> torch.Tensor:
         """
         Aplica a restrição geométrica da polyline ao tensor de probabilidades,
@@ -774,12 +756,11 @@ class MainController():
             prob:         Tensor [num_objects+1, H, W] de probabilidades.
             obj_id:       ID do objeto ativo (dono da polyline).
             frame_idx:    Índice do frame atual.
-            use_tracked:  Passa para _build_barrier_mask.
 
         Returns:
             O tensor `prob` modificado in-place com a barreira aplicada.
         """
-        barrier = self._build_barrier_mask(obj_id, frame_idx, use_tracked)
+        barrier = self._build_barrier_mask(obj_id, frame_idx)
 
         if barrier is None:
             return prob
@@ -848,8 +829,7 @@ class MainController():
         self.curr_prob = self._apply_polyline_barrier(
             self.curr_prob,
             obj_id=self.curr_object,
-            frame_idx=self.curr_ti,
-            use_tracked=False
+            frame_idx=self.curr_ti
         )
 
         # Atualiza máscara numpy, salva e redesenha
@@ -1021,7 +1001,7 @@ class MainController():
     def on_init_frame_from_yolo(self):
         """
         Inicializa o frame atual processando TODAS as detecções YOLO já carregadas na memória.
-        Gera máscaras com SAM 2 e injeta no sistema.
+        Gera máscaras com SAM e injeta no sistema.
         """
         # 1. Obter candidatos da memória (Hashmap self.yolo_data)
         candidates = self.get_current_yolo_candidates()
@@ -1071,12 +1051,12 @@ class MainController():
             # Isso economiza tempo de rede se o objeto já estiver segmentado
             # Mas como é só bbox, o cálculo de IoU aqui seria impreciso, melhor deixar a máscara decidir.
 
-            self.gui.text(f" -> SAM 2 generating: {class_name} ({i+1}/{len(valid_candidates)})...")
+            self.gui.text(f" -> SAM generating: {class_name} ({i+1}/{len(valid_candidates)})...")
             self.gui.process_events()
 
-            # Chama a API do SAM 2 (usando seu controlador remoto existente)
+            # Chama o servidor SAM
             # Passamos IDs temporários (-1) para não sujar o histórico de cliques de refinamento
-            mask_tensor = self.sam2_ctrl.predict_bbox(
+            mask_tensor = self.sam_ctrl.predict_bbox(
                 self.curr_image_np, 
                 bbox, 
                 frame_idx=self.curr_ti, 
@@ -1189,14 +1169,14 @@ class MainController():
         self.save_labels()
         
         # 2. Gera a Máscara
-        if self.active_model_name == 'SAM2':
-            self.gui.text(f"Enviando BBox para SAM 2 API...")
+        if self.active_model_name in SAM_MODELS:
+            self.gui.text("Sending box to the SAM server...")
             self.gui.process_events()
             
             image_np = self.curr_image_np 
             bbox = [x1, y1, x2, y2]
             
-            mask_tensor = self.sam2_ctrl.predict_bbox(
+            mask_tensor = self.sam_ctrl.predict_bbox(
                 image_np, 
                 bbox, 
                 frame_idx=self.curr_ti, 
@@ -1215,9 +1195,9 @@ class MainController():
                 self.interacted_prob = aggregate_wbg(prob_map[1:], keep_bg=True, hard=True)
                 
                 self.update_interacted_mask()
-                self.gui.text(f"SAM 2 mask received for object {curr_id}.")
+                self.gui.text(f"SAM mask received for object {curr_id}.")
             else:
-                self.gui.text("Error getting mask from SAM 2.")
+                self.gui.text("Error getting mask from SAM.")
                 
         else:
             self._event_yolo_edit_pending = True  # the bbox click goes as via='yolo'
@@ -1513,41 +1493,204 @@ class MainController():
         model_weights = torch.load(self.cfg.weights, map_location=self.device, weights_only=True)
         self.cutie.load_weights(model_weights)
 
-        self.click_ctrl = ClickController(self.cfg.ritm_weights, device=self.device)
-        self.sam2_ctrl = RemoteSAMController(api_url="http://localhost:7263", device=self.device)
-
         self.ritm_ctrl = ClickController(self.cfg.ritm_weights, device=self.device)
-        self.sam2_ctrl = RemoteSAMController(api_url="http://localhost:7263", device=self.device)
+        self.sam_settings = SamServerSettings.from_cfg(self.cfg)
+        self.sam_server = SamServerManager(self.sam_settings)
+        self.sam_ctrl = SAMClickController(self.sam_settings.url, device=self.device)
+        self._sam_pending = None  # {choice, roles, deadline} while a server starts
+        self._sam_timer = QTimer()
+        self._sam_timer.setInterval(1000)
+        self._sam_timer.timeout.connect(self._poll_sam_server)
         self.click_ctrl = self.ritm_ctrl
+        self.active_propagator = 'Cutie'  # or a SAM_MODELS key
 
-        print("Carregando Co-Tracker...")
-        self.cotracker = CoTrackerPredictor(checkpoint=None) # O checkpoint é baixado automaticamente no 1º uso
-        self.cotracker = self.cotracker.to(self.device)
-        self.cotracker.eval()
+    # --- model selection: RITM / Cutie in-process, SAM through servers/sam_server ---
+    def set_segmentation_model(self, choice: str):
+        """Click model menu: 'RITM', 'SAM3' or 'SAM2.1'."""
+        if choice == 'RITM':
+            self._drop_sam_request('clicker')
+            self._activate_clicker(self.ritm_ctrl, 'RITM', 'RITM (local)')
+        elif choice in SAM_MODELS:
+            self._request_sam('clicker', choice)
+        else:
+            raise ValueError(f'unknown segmentation model {choice!r}')
 
-        ''' 
-        #self.click_ctrl = ClickController(self.cfg.ritm_weights, device=self.device)
-        if not hasattr(self.cfg, 'sam2_weights') or not hasattr(self.cfg, 'sam2_config'):
-            log.error("sam2_weights ou sam2_config não encontrados no seu .yaml.")
-            raise ValueError("Faltando caminhos de configuração do SAM 2")
-            
-        self.click_ctrl = SAM2ClickController(
-            checkpoint_path=self.cfg.sam2_weights,
-            model_cfg_path=self.cfg.sam2_config,
-            device=self.device
-        )
-        '''
+    def set_propagator(self, choice: str):
+        """Propagation menu: 'Cutie' or 'SAM3'. The new propagator starts with empty memory."""
+        if self.propagating:
+            self.gui.text("Pause the propagation before changing the propagator.")
+            self._sync_model_menu()
+        elif choice == 'Cutie':
+            self._drop_sam_request('propagator')
+            self._use_cutie()
+        elif choice == 'SAM3':
+            self._request_sam('propagator', choice)
+        else:
+            raise ValueError(f'unknown propagator {choice!r}')
 
-    def set_segmentation_model(self, model_name: str):
-        """Alterna entre os modelos"""
-        if model_name == 'RITM':
-            self.click_ctrl = self.ritm_ctrl
-            self.active_model_name = 'RITM'
-            self.gui.text("Model changed to: RITM (Local)")
-        elif model_name == 'SAM2':
-            self.click_ctrl = self.sam2_ctrl
-            self.active_model_name = 'SAM2'
-            self.gui.text("Model changed to: SAM 2 (Remote API)")
+    def _request_sam(self, role: str, choice: str):
+        """Activate ``choice`` for ``role``, starting its server first if none answers.
+
+        One server serves both roles, with one model. Until it is ready the current model
+        stays active; a role that was using a server being replaced falls back to local.
+        """
+        if self.propagating:
+            self.gui.text("Pause the propagation before changing the model.")
+            self._sync_model_menu()
+            return
+        if self._sam_pending is not None and self._sam_pending['choice'] == choice:
+            self._sam_pending['roles'].add(role)
+            self._sync_model_menu()
+            return
+        self._cancel_sam_start()
+        settings, label = self.sam_settings, SAM_MODELS[choice]['label']
+        info = self._sam_info(settings.url)
+        problem = None
+        if (info is not None and info.get('name') == expected_name(choice, settings)
+                and not self.sam_server.outdated(choice)):
+            self._sam_ready(role, choice, info, settings.url)
+            return
+        if info is not None and not self.sam_server.running():
+            problem = (f"Port {settings.port} already serves {info.get('name')!r}, a server "
+                       f"SCutie did not start. Stop it or change the port in Environment "
+                       f"settings -> SAM server.")
+        elif info is None and not settings.autostart:
+            problem = (f"No SAM server at {settings.url}. Enable auto-start in Environment "
+                       f"settings -> SAM server, or run: make sam-server "
+                       f"MODEL={SAM_MODELS[choice]['model']}")
+        else:
+            self._fall_back_to_local(f'replaced by {label}')
+            try:
+                self.sam_server.start(choice)
+            except OSError as exc:
+                problem = f"Could not start the SAM server: {exc}"
+        if problem:
+            self.gui.text(problem)
+        else:
+            self._sam_pending = {'choice': choice, 'roles': {role}, 'url': settings.url,
+                                 'deadline': time.monotonic() + SAM_START_TIMEOUT_S}
+            self._sam_timer.start()
+            self.gui.text(f"Starting the {label} server in env '{settings.env}' (loading the "
+                          f"model takes up to a minute; {self.active_model_name} and "
+                          f"{self.active_propagator} stay active meanwhile)…")
+        self._sync_model_menu()
+
+    def _sam_info(self, url: str) -> Optional[dict]:
+        try:
+            return SAMClickController(url).server_info()
+        except SamServerError:
+            return None
+
+    def _sam_ready(self, role: str, choice: str, info: dict, url: str):
+        label = SAM_MODELS[choice]['label']
+        if role == 'clicker':
+            self.sam_ctrl = SAMClickController(url, device=self.device)
+            self._activate_clicker(self.sam_ctrl, choice, f"{label} (server, {info['name']})")
+        elif not info.get('propagation'):
+            self.gui.text(f"The server at {url} cannot propagate; restart it.")
+            self._sync_model_menu()
+        else:
+            self._activate_propagator(SamPropagator(
+                url, info, lambda: (int(self.curr_ti), int(self.T), self.propagate_direction,
+                                    int(self.num_objects)), device=self.device), choice)
+
+    def _fall_back_to_local(self, why: str):
+        """The server is about to go away: stop using it."""
+        if self.active_model_name in SAM_MODELS:
+            self._activate_clicker(self.ritm_ctrl, 'RITM', f'RITM (local); SAM server {why}')
+        if self.active_propagator in SAM_MODELS:
+            self._use_cutie()
+
+    def _use_cutie(self):
+        self._activate_propagator(InferenceCore(self.cutie, self.cfg), 'Cutie')
+
+    def _sync_model_menu(self):
+        pending = self._sam_pending or {'roles': ()}
+        self.gui.sync_model_menu(self.active_model_name, self.active_propagator,
+                                 {role: pending['choice'] for role in pending['roles']})
+
+    def _drop_sam_request(self, role: str):
+        if self._sam_pending is not None:
+            self._sam_pending['roles'].discard(role)
+            if not self._sam_pending['roles']:
+                self._cancel_sam_start()
+
+    def _cancel_sam_start(self):
+        if self._sam_pending is not None:
+            self._sam_timer.stop()
+            self._sam_pending = None
+            self.sam_server.stop()
+
+    def _poll_sam_server(self):
+        pending = self._sam_pending
+        if pending is None:
+            self._sam_timer.stop()
+            return
+        if self.propagating:  # switch only between runs
+            return
+        label = SAM_MODELS[pending['choice']]['label']
+        info = self._sam_info(pending['url']) if self.sam_server.running() else None
+        if info is not None:
+            self._sam_timer.stop()
+            self._sam_pending = None
+            for role in sorted(pending['roles']):
+                self._sam_ready(role, pending['choice'], info, pending['url'])
+        elif not self.sam_server.running() or time.monotonic() > pending['deadline']:
+            self._cancel_sam_start()
+            self.gui.text(f"The {label} server did not start. Log "
+                          f"({self.sam_server.log_path}):\n{self.sam_server.log_tail()}")
+            self._sync_model_menu()
+
+    def _activate_clicker(self, new_ctrl, name: str, label: str):
+        if self.interaction is not None:  # clicks of one session come from one model
+            self._log(lambda: self._end_click_session('model_switch'))
+            self.complete_interaction()
+        self.click_ctrl.unanchor()
+        self.click_ctrl = new_ctrl
+        self.click_ctrl.unanchor()
+        self.active_model_name = name
+        self._sync_model_menu()
+        self.gui.text(f"Model changed to: {label}")
+        self._log(lambda: self._refresh_model(self.click_ctrl.describe(), 'model_switch'))
+
+    def _activate_propagator(self, processor, name: str):
+        self.processor.clear_memory()
+        self.processor = processor
+        if 'cuda' in self.device:
+            torch.cuda.empty_cache()  # the SAM server needs what the old memory bank held
+        self.active_propagator = name
+        self._last_propagation_num_objects = self.num_objects
+        self._sync_model_menu()
+        self.update_memory_gauges()
+        self.gui.text(f"Propagator changed to: {name} (its memory starts empty)")
+        self._log(lambda: self._refresh_model(self._describe_propagator(), 'model_switch'))
+
+    def _describe_propagator(self) -> ModelDescriptor:
+        if self.active_propagator in SAM_MODELS:
+            return self.processor.describe()
+        return describe_cutie(self.cfg, str(self.device))
+
+    def update_sam_settings(self, **changes):
+        """Environment settings -> SAM server; applies at the next SAM model selection."""
+        if all(getattr(self.sam_settings, key) == value for key, value in changes.items()):
+            return  # the fields also report a plain focus loss
+        for key, value in changes.items():
+            setattr(self.sam_settings, key, value)
+        if self.sam_server.running():
+            self.gui.text("SAM server settings changed; pick the SAM model again to apply.")
+
+    def stop_sam_server(self):
+        if self.propagating:
+            self.gui.text("Pause the propagation before stopping the SAM server.")
+            return
+        ours = self.sam_server.proc is not None  # starting, running or crashed
+        self._cancel_sam_start()
+        if ours:
+            self._fall_back_to_local('stopped')
+            self.sam_server.stop()
+        else:
+            self.gui.text("No SAM server started by SCutie is running.")
+        self._sync_model_menu()
 
     def hit_number_key(self, number: int, *, origin: str = 'other'):
         # origin (key | list | dial | pick | auto) is keyword-only so no Qt signal argument can
@@ -1582,6 +1725,12 @@ class MainController():
         self.gui.update_connections_ui(number)
         self._refresh_possible_connections_ui(number)
         self.gui.update_propagate_selected_state(number > 0)
+
+    def _click_failed(self, exc: Exception, is_new_interaction: bool):
+        if is_new_interaction:  # the next click must start over, polyline anchors included
+            self._log(lambda: self._end_click_session('other'))
+            self.complete_interaction()
+        self.gui.text(f'Click failed, mask unchanged. {exc}')
 
     def click_fn(self, action: Literal['left', 'right', 'middle', 'pick'], x: int, y: int):
         if self.propagating:
@@ -1650,7 +1799,11 @@ class MainController():
                 event_before = self._log_capture(self._curr_object_snapshot)
                 t_push = time.perf_counter()
                 # 1. Aplica o seu clique atual (ex: Botão Esquerdo no cano)
-                self.interaction.push_point(x, y, is_neg=(action == 'right'))
+                try:
+                    self.interaction.push_point(x, y, is_neg=(action == 'right'))
+                except SamServerError as exc:
+                    self._click_failed(exc, is_new_interaction)
+                    return
                 t_pushed = time.perf_counter()
 
                 # Persiste o clique real do usuário. Fica ANTES da injeção de
@@ -1666,7 +1819,11 @@ class MainController():
                     anchors_for_obj = self.negative_anchors.get(self.curr_object, [])
                     for (t, ax, ay) in anchors_for_obj:
                         if t == self.curr_ti:
-                            self.interaction.push_point(ax, ay, is_neg=True)
+                            try:
+                                self.interaction.push_point(ax, ay, is_neg=True)
+                            except SamServerError as exc:
+                                self._click_failed(exc, is_new_interaction)
+                                return
 
                 self.interacted_prob = self.interaction.predict().to(self.device, non_blocking=True)
                 t_predicted = time.perf_counter()
@@ -1681,8 +1838,7 @@ class MainController():
                 self.interacted_prob = self._apply_polyline_barrier(
                     self.interacted_prob,
                     obj_id=self.curr_object,
-                    frame_idx=self.curr_ti,
-                    use_tracked=False  # Modo estático: usa âncoras do frame atual
+                    frame_idx=self.curr_ti
                 )
                 # ==========================================================
 
@@ -1990,7 +2146,8 @@ class MainController():
             
             # Reinicializa o processador se o num_objects mudou
             if hasattr(self, '_last_propagation_num_objects'):
-                if self._last_propagation_num_objects != self.num_objects:
+                if (self.active_propagator == 'Cutie'
+                        and self._last_propagation_num_objects != self.num_objects):
                     print(f"DEBUG: Recriando InferenceCore para suportar {self.num_objects} objetos")
                     self.processor = InferenceCore(self.cutie, self.cfg)
                     print(f"DEBUG: InferenceCore recriado com sucesso")
@@ -2038,8 +2195,6 @@ class MainController():
             dataset = PropagationReader(self.res_man, self.curr_ti, self.propagate_direction)
             loader = get_data_loader(dataset, self.cfg.num_read_workers)
 
-            self.compute_point_tracks()
-
             # --- LOOP DE PROPAGAÇÃO ---
             frame_count = 0
             event_exit = 'loader_exhausted'
@@ -2057,8 +2212,13 @@ class MainController():
                 print(f"\n--- DEBUG: Frame {self.curr_ti} (iteração {frame_count}) ---")
                 print(f"curr_prob.shape antes do step: {self.curr_prob.shape}")
 
-                # Cutie Propaga (A única passada pela rede neural no loop)
-                self.curr_prob = self.processor.step(self.curr_image_torch)
+                # O propagador ativo (Cutie ou SAM 3) processa o frame (a única passada pela rede neural no loop)
+                try:
+                    self.curr_prob = self.processor.step(self.curr_image_torch)
+                except SamServerError as exc:  # this frame keeps the mask it had on disk
+                    self.gui.text(f'Propagation stopped at t={self.curr_ti}: {exc}')
+                    event_exit = 'propagator_error'
+                    break
                 
                 print(f"curr_prob.shape após step: {self.curr_prob.shape}")
 
@@ -2073,8 +2233,7 @@ class MainController():
                         self.curr_prob = self._apply_polyline_barrier(
                             self.curr_prob,
                             obj_id=obj_id,
-                            frame_idx=self.curr_ti,
-                            use_tracked=True  # Modo propagação: usa Co-Tracker
+                            frame_idx=self.curr_ti
                         )
                 # ==========================================================
 
@@ -2159,12 +2318,12 @@ class MainController():
                             print(f"DEBUG: curr_prob.shape ANTES de expansão: {self.curr_prob.shape}")
                             
                             # Chama API
-                            mask_tensor = self.sam2_ctrl.predict_bbox(
+                            mask_tensor = self.sam_ctrl.predict_bbox(
                                 self.curr_image_np, bbox, frame_idx=self.curr_ti, obj_id=next_obj_id
                             )
                             
                             if mask_tensor is not None:
-                                print(f"DEBUG: Máscara SAM2 recebida, shape: {mask_tensor.shape}")
+                                print(f"DEBUG: Máscara SAM recebida, shape: {mask_tensor.shape}")
                                 
                                 # Expande curr_prob ANTES
                                 old_prob = self.curr_prob
@@ -2234,6 +2393,8 @@ class MainController():
                     break
 
             self._log(lambda: self._propagation_ended(frame_count, event_exit))
+            if self.active_propagator in SAM_MODELS:
+                self.processor.end_run()
             print(f"=== DEBUG: Fim on_propagate ===\n")
 
             if self.single_object_propagation is not None:
@@ -2418,12 +2579,12 @@ class MainController():
                             print(f"DEBUG: curr_prob.shape ANTES de expansão: {self.curr_prob.shape}")
                             
                             # Chama API
-                            mask_tensor = self.sam2_ctrl.predict_bbox(
+                            mask_tensor = self.sam_ctrl.predict_bbox(
                                 self.curr_image_np, bbox, frame_idx=self.curr_ti, obj_id=next_obj_id
                             )
                             
                             if mask_tensor is not None:
-                                print(f"DEBUG: Máscara SAM2 recebida, shape: {mask_tensor.shape}")
+                                print(f"DEBUG: Máscara SAM recebida, shape: {mask_tensor.shape}")
                                 
                                 # *** CORREÇÃO: Expande curr_prob ANTES ***
                                 old_prob = self.curr_prob
@@ -2484,61 +2645,6 @@ class MainController():
             self.on_slider_update()
             self.gui.process_events()
     '''
-
-    def compute_point_tracks(self) -> None:
-        """
-        Executa o Co-Tracker para todos os objetos que possuem âncoras de contenção.
-        Cada objeto tem seus pontos rastreados de forma independente.
-        Resultados são armazenados em self.tracked_points e self.tracked_visibility
-        indexados pelo ID do objeto.
-        """
-        if not self.negative_anchors:
-            return
-        self._log(lambda: any(self.negative_anchors.values())
-                  and self._deprecated('cotracker', 'track', source='auto'))
-
-        self.gui.text("Calculating containment point tracking per object...")
-        self.gui.process_events()
-
-        # Carrega todos os frames uma única vez (evita I/O repetido por objeto).
-        video_frames: list[torch.Tensor] = []
-        for ti in range(self.length):
-            img_np = self.res_man.get_image(ti)
-            img_torch = torch.from_numpy(img_np).permute(2, 0, 1).float() / 255.0
-            video_frames.append(img_torch)
-        # Shape: [1, T, 3, H, W]
-        video_tensor = torch.stack(video_frames).unsqueeze(0).to(self.device)
-
-        self.tracked_points = {}
-        self.tracked_visibility = {}
-
-        for obj_id, anchors in self.negative_anchors.items():
-            if not anchors:
-                continue
-
-            # Monta queries no formato Co-Tracker: [B, N, 3] = (frame_idx, x, y)
-            queries_list = [[float(t), float(x), float(y)] for (t, x, y) in anchors]
-            queries_tensor = (
-                torch.tensor(queries_list, dtype=torch.float32)
-                .unsqueeze(0)
-                .to(self.device)
-            )
-
-            with torch.inference_mode():
-                pred_tracks, pred_visibility = self.cotracker(
-                    video=video_tensor,
-                    queries=queries_tensor
-                )
-
-            # Remove dimensão de batch: [T, N, 2] e [T, N]
-            self.tracked_points[obj_id] = pred_tracks.squeeze(0)
-            self.tracked_visibility[obj_id] = pred_visibility.squeeze(0)
-
-            self.gui.text(
-                f"  Obj {obj_id}: {len(anchors)} point(s) tracked successfully."
-            )
-
-        self.gui.text("Tracking completed for all objects.")
 
     def is_box_empty_in_mask(self, bbox, mask_np, threshold=0.1):
         """
@@ -2871,8 +2977,6 @@ class MainController():
         target = obj_id if obj_id is not None else self.curr_object
 
         cleared_anchors = self.negative_anchors.pop(target, [])
-        self.tracked_points.pop(target, None)
-        self.tracked_visibility.pop(target, None)
 
         n = len(cleared_anchors)
         self._log(lambda: self._emit(PolylineCleared(
@@ -3047,8 +3151,7 @@ class MainController():
                 self.cfg['mem_every'] = self.gui.mem_every_box.value()
 
             self.processor.update_config(self.cfg)
-            self._log(lambda: self._refresh_model(describe_cutie(self.cfg, str(self.device)),
-                                                  'memory_params'))
+            self._log(lambda: self._refresh_model(self._describe_propagator(), 'memory_params'))
             self._log(self._memory_params_changed)
 
     def on_clear_memory(self):

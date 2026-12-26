@@ -108,7 +108,6 @@ class _Fake:
         self.last_deleted_info = None
         self._event_removed_at = None
         self.negative_anchors = {}
-        self.tracked_points, self.tracked_visibility = {}, {}
         self.object_labels, self.object_models, self.object_sizes = {}, {}, {}
         self.object_references, self.object_inverted = {}, {}
         self.overlay_layer = None

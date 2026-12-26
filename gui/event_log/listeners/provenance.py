@@ -10,7 +10,9 @@ MANUAL_OPS = ('click', 'brush', 'erase', 'bbox', 'polyline', 'exclusion_polygon'
 class ProvenanceTracker:
     """Materialised per-(frame, obj) view of how each mask came to be.
 
-    Fed with bus envelopes (reads only ``event`` and ``data``). ``events.jsonl`` stays the source of
+    Fed with bus envelopes (reads ``event``, ``data`` and ``models``). An entry's ``model`` is the id
+    of the last model that wrote the mask (its descriptor is in the model_activated event); None
+    when no model did, e.g. a brush-only mask. ``events.jsonl`` stays the source of
     truth; ``provenance.json`` can be rebuilt with ``from_events``.
     """
 
@@ -18,6 +20,7 @@ class ProvenanceTracker:
         self.path = path
         self._entries: dict = {}
         self._removed: dict = {}  # obj -> stack of {frame: entry copy or None}
+        self._models: dict = {}  # role -> model id, of the event being handled
         self._dirty = False
         self.skipped_lines = 0  # malformed envelopes ignored by from_events
         self.first_error: Optional[str] = None  # repr of the first handler error in from_events
@@ -51,11 +54,13 @@ class ProvenanceTracker:
     def __call__(self, envelope: dict) -> None:
         handler = getattr(self, '_on_' + envelope['event'], None)
         if handler is not None:
+            self._models = envelope.get('models') or {}
             handler(envelope.get('data') or {})
 
-    def _set(self, frame, obj, source, run_id=None):
+    def _set(self, frame, obj, source, run_id=None, model=None):
         self._entries[(int(frame), int(obj))] = {
-            'source': source, 'run_id': run_id, 'edited_after_propagation': False, 'ops': []}
+            'source': source, 'run_id': run_id, 'model': model,
+            'edited_after_propagation': False, 'ops': []}
         self._dirty = True
 
     def _edit(self, frame, obj, op, source=None):
@@ -75,13 +80,15 @@ class ProvenanceTracker:
     def _on_propagation_frame(self, d):
         for obj, info in d['objects'].items():
             if info['area_after'] > 0:
-                self._set(d['frame'], obj, 'propagated', d['run_id'])
+                self._set(d['frame'], obj, 'propagated', d['run_id'],
+                          self._models.get('propagator'))
             elif (int(d['frame']), int(obj)) in self._entries:
                 # the run left no pixels: an older (e.g. manual) source would be stale
                 self._set(d['frame'], obj, 'cleared', d['run_id'])
 
     def _on_click(self, d):
         self._edit(d['frame'], d['obj'], 'click')
+        self._entries[(int(d['frame']), int(d['obj']))]['model'] = self._models.get('clicker')
 
     def _on_bbox_drawn(self, d):
         pass  # the resulting click carries via='bbox_center'

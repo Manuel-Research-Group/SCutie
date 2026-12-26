@@ -80,3 +80,12 @@ def describe_ritm(weights_path: str, fast_mode: bool, zoomin_params: dict,
         config={'fast_mode': fast_mode, 'zoomin_params': _plain(zoomin_params),
                 'predictor': predictor},
         device=device)
+
+
+def describe_sam(info: dict, role: str, url: str, **config) -> ModelDescriptor:
+    """``info`` is the /info answer of servers/sam_server."""
+    return ModelDescriptor(
+        role=role, name=info['name'], impl=f"sam-server/{info['impl']}",
+        weights_path=info.get('weights_path', ''), weights_sha256=info.get('weights_sha256', ''),
+        weights_bytes=int(info.get('weights_bytes', 0)),
+        config={**info.get('config', {}), 'url': url, **config}, device=info.get('device', ''))

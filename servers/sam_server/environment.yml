@@ -1,0 +1,27 @@
+# conda env create -f servers/sam_server/environment.yml
+# then: pip install -e /path/to/facebookresearch/sam3  (and, for the SAM 2.1 baseline,
+#       SAM2_BUILD_CUDA=0 pip install git+https://github.com/facebookresearch/sam2.git)
+name: sam3
+channels: [conda-forge]
+dependencies:
+  - python=3.12
+  - pip
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cu128
+      - torch==2.10.0
+      - torchvision
+      - fastapi
+      - uvicorn[standard]
+      - python-multipart
+      - pillow
+      - requests
+      - pytest
+      # runtime imports sam3 needs but does not declare (found installing 2026-12-26)
+      - setuptools<81      # sam3 still imports pkg_resources
+      - numpy>=1.26,<2
+      - einops
+      - psutil
+      - opencv-python-headless<4.12
+      - pycocotools
+      - scikit-image
+      - tifffile<2026

@@ -207,8 +207,8 @@ def test_propagation_empties_edited_object_clears_it():
     tr(env('propagation_frame', run_id='r1', frame=10,
            objects={'1': {'area_before': 5, 'area_after': 0, 'iou': None}}))
     st = tr.state(10, 1)
-    assert st == {'source': 'cleared', 'run_id': 'r1', 'edited_after_propagation': False,
-                  'ops': []}
+    assert st == {'source': 'cleared', 'run_id': 'r1', 'model': None,
+                  'edited_after_propagation': False, 'ops': []}
     assert not tr.is_manually_edited(10, 1)
     prop(tr, 10, [1], run_id='r2')  # reappears: plain propagated, not a corrected frame
     assert tr.state(10, 1)['source'] == 'propagated' and not tr.is_manually_edited(10, 1)
@@ -238,3 +238,20 @@ def test_from_events_records_first_handler_error():
     assert tr.skipped_lines == 3
     assert tr.first_error == repr(KeyError('obj'))
     assert ProvenanceTracker.from_events([good]).first_error is None
+
+
+def test_entry_names_the_last_model_that_wrote_the_mask():
+    tr = ProvenanceTracker(None)
+
+    def send(event, clicker, propagator, **data):
+        tr({'event': event, 'models': {'clicker': clicker, 'propagator': propagator},
+            'data': {'frame': 1, 'obj': 2, **data}})
+
+    send('brush_stroke', 'ritm-a', 'cutie-b')
+    assert tr.state(1, 2)['model'] is None
+    send('click', 'sam3-c', 'cutie-b')
+    assert tr.state(1, 2)['model'] == 'sam3-c'
+    send('propagation_frame', 'sam3-c', 'sam3-d', run_id='r', objects={'2': {'area_after': 9}})
+    assert tr.state(1, 2)['model'] == 'sam3-d'
+    send('brush_stroke', 'sam3-c', 'cutie-b')  # a brush edit keeps the model it corrects
+    assert tr.state(1, 2)['model'] == 'sam3-d'

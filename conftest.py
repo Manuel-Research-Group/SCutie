@@ -17,8 +17,6 @@ _MOCKED = [
     'cutie.inference.inference_core',
     'cutie.utils',
     'cutie.utils.download_models',
-    'cotracker',
-    'cotracker.predictor',
     'PySide6',
     'PySide6.QtWidgets',
     'PySide6.QtCore',
@@ -29,7 +27,8 @@ _MOCKED = [
     'gui.click_controller',
     'gui.reader',
     'gui.exporter',
-    'gui.remote_sam_controller',
+    'gui.sam_click_controller',
+    'gui.sam_propagator',
 ]
 
 for _mod in _MOCKED:

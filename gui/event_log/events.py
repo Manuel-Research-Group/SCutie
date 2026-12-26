@@ -350,6 +350,7 @@ class PropagationEnded(Event):
     n_frames: int
     duration_s: Optional[float]
     reason: str  # user_paused | yolo_new_object | video_boundary | loader_exhausted
+    #              propagator_error
 
 
 @dataclass(kw_only=True)
@@ -425,9 +426,12 @@ class Screenshot(Event):
 
 @dataclass(kw_only=True)
 class DeprecatedFeatureUsed(Event):
-    """YOLO / Co-Tracker ran (discontinued). frame/obj set when one mask is affected."""
+    """YOLO ran (discontinued). frame/obj set when one mask is affected.
+
+    Logs written before 2026-12-26 may also carry feature='cotracker' (removed since).
+    """
     NAME: ClassVar[str] = 'deprecated_feature_used'
-    feature: str  # yolo | cotracker
-    action: str  # yolo: load | init | accept | edit | auto_add; cotracker: track
+    feature: str  # yolo
+    action: str  # yolo: load | init | accept | edit | auto_add
     frame: Optional[int]
     obj: Optional[int]

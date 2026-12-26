@@ -119,6 +119,7 @@ class _Fake:
         self._event_pause_requested = False
         self._event_memory_params = None
         self.processor = SimpleNamespace(memory=SimpleNamespace(work_mem=_Store(4, 10)))
+        self.active_propagator = 'Cutie'
         self.propagate_calls = []
 
     def on_propagate(self):
