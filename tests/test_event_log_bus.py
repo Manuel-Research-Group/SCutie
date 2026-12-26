@@ -118,3 +118,28 @@ def test_report_error_public_once():
     bus.report_error('a')
     bus.report_error('b')
     assert errors == ['a']
+
+
+def test_recorder_repairs_missing_trailing_newline(tmp_path):
+    path = tmp_path / 'events.jsonl'
+    path.write_text('{"seq": 1}\n{"seq": 2, "da', encoding='utf-8')  # crash mid-write
+    rec = JsonlRecorder(str(path))
+    rec({'seq': 1, 'event': 'session_start'})
+    rec({'seq': 2})
+    rec.close()
+    lines = path.read_text(encoding='utf-8').split('\n')
+    assert lines == ['{"seq": 1}', '{"seq": 2, "da', '{"seq": 1, "event": "session_start"}',
+                     '{"seq": 2}', '']
+
+
+def test_recorder_no_repair_when_tail_is_clean_or_empty(tmp_path):
+    path = tmp_path / 'events.jsonl'
+    path.write_text('', encoding='utf-8')
+    rec = JsonlRecorder(str(path))
+    rec({'seq': 1})
+    rec.close()
+    assert path.read_text(encoding='utf-8') == '{"seq": 1}\n'
+    rec = JsonlRecorder(str(path))
+    rec({'seq': 2})
+    rec.close()
+    assert path.read_text(encoding='utf-8') == '{"seq": 1}\n{"seq": 2}\n'
