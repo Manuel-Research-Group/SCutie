@@ -125,3 +125,60 @@ class AutoNegativeAnchors(Event):
     obj: int
     frame: int
     count: int
+
+
+@dataclass(kw_only=True)
+class BrushStroke(Event):
+    """One brush/eraser stroke, press to release (or to a frame change mid-stroke)."""
+    NAME: ClassVar[str] = 'brush_stroke'
+    obj: int
+    frame: int
+    tool: str  # selection tool at press: brush | eraser
+    effective_erase: bool  # right button inverts the tool
+    radius: int
+    n_points: int
+    path_px: float
+    duration_s: float
+    area_before: int
+    area_after: int
+    added_from_bg: int
+    removed: int
+    taken_from: dict  # {other_obj: px}
+    bbox: Optional[list]  # [x1, y1, x2, y2] of changed pixels
+    closed_by: str  # release | frame_change
+
+
+@dataclass(kw_only=True)
+class BrushSizeChanged(Event):
+    NAME: ClassVar[str] = 'brush_size_changed'
+    old: int
+    new: int
+    origin: str  # dial (dial or slider, debounced) | key
+
+
+@dataclass(kw_only=True)
+class ToolChanged(Event):
+    NAME: ClassVar[str] = 'tool_changed'
+    old: str
+    new: str
+
+
+@dataclass(kw_only=True)
+class ModeChanged(Event):
+    NAME: ClassVar[str] = 'mode_changed'
+    old: str
+    new: str
+
+
+@dataclass(kw_only=True)
+class ObjectSelected(Event):
+    NAME: ClassVar[str] = 'object_selected'
+    old: int
+    new: int
+    origin: str  # key | list | dial | pick | auto | other
+
+
+@dataclass(kw_only=True)
+class ObjectAdded(Event):
+    NAME: ClassVar[str] = 'object_added'
+    obj: int

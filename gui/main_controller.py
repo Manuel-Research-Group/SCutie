@@ -48,7 +48,9 @@ from gui.event_log import measure
 from gui.event_log.bus import EventBus
 from gui.event_log.events import (Event, SessionStart, SessionEnd, ModelActivated, AppFocus,
                                   MaskFirstSeen, Click, ClickSessionStart, ClickSessionEnd,
-                                  ClickIgnored, BboxDrawn, AutoNegativeAnchors)
+                                  ClickIgnored, BboxDrawn, AutoNegativeAnchors, BrushStroke,
+                                  ToolChanged, ModeChanged, ObjectSelected, ObjectAdded)
+from gui.event_log.stroke import StrokeAccumulator
 from gui.event_log.models import ModelDescriptor, describe_cutie
 from gui.event_log.session import (should_activate, new_session_id, git_info, log_continuity,
                                    count_mask_pngs)
@@ -71,6 +73,7 @@ class MainController():
         self._model_ids: Dict[str, str] = {}
         self._event_click_session: Optional[dict] = None  # {obj, frame, n_clicks}; log only
         self._event_click_via = 'direct'  # 'bbox_center' while on_bbox_complete clicks; log only
+        self._event_stroke: Optional[StrokeAccumulator] = None  # open brush stroke; log only
 
         # setting up the workspace
         if cfg["workspace"] is None:
@@ -317,6 +320,23 @@ class MainController():
             count = sum(1 for (t, _, _) in self.negative_anchors.get(obj, []) if t == frame)
             if count:
                 self._emit(AutoNegativeAnchors(obj=obj, frame=frame, count=count))
+
+    # ---- brush strokes (call via _log / _log_capture) ----
+    def _open_brush_stroke(self, x, y, is_eraser: bool) -> StrokeAccumulator:
+        stroke = StrokeAccumulator(
+            obj=self.curr_object, frame=self.curr_ti, tool=self.selection_tool,
+            effective_erase=is_eraser, radius=self.brush_size,
+            mask_before=self.curr_mask.copy(), t0=time.monotonic())
+        stroke.add(x, y)
+        return stroke
+
+    def _close_brush_stroke(self, closed_by: str) -> None:
+        stroke = self._event_stroke
+        if stroke is None:
+            return
+        self._event_stroke = None
+        self._emit(BrushStroke(closed_by=closed_by,
+                               **stroke.finish(self.curr_mask, time.monotonic())))
 
     def _init_event_log(self) -> None:
         """Activate the event log if allowed; otherwise leave the workspace untouched."""
@@ -648,6 +668,13 @@ class MainController():
         if self.curr_mask is None:
             return
 
+        # audit: snapshot the mask before the stroke's first dab; later dabs only append points
+        if self._event_stroke is None:
+            self._event_stroke = self._log_capture(
+                lambda: self._open_brush_stroke(x, y, is_eraser))
+        else:
+            self._event_stroke.add(x, y)
+
         ix, iy = int(x), int(y)
         radius = self.brush_size
 
@@ -725,6 +752,7 @@ class MainController():
         self.update_canvas()
         self.save_current_mask()
         self.curr_frame_dirty = False
+        self._log(lambda: self._close_brush_stroke('release'))
 
     def on_init_frame_from_yolo(self):
         """
@@ -841,7 +869,7 @@ class MainController():
             self.gui.text(f"Success! {added_count} objects initialized on Frame {self.curr_ti}.")
             
             # Muda o foco para o último objeto criado para facilitar edição
-            self.hit_number_key(next_obj_id - 1)
+            self.hit_number_key(next_obj_id - 1, origin='auto')
         else:
             self.gui.text("Process finished, but no new object was added (overlap or API failure).")
 
@@ -885,7 +913,7 @@ class MainController():
         class_name = box.get('class_name', 'Unknown')
         
         # 1. Cria novo objeto e configura label
-        self.on_add_object() 
+        self.on_add_object(origin='auto')
         curr_id = self.curr_object
         self.object_labels[curr_id] = class_name
         self.gui.update_object_label(class_name)
@@ -931,7 +959,10 @@ class MainController():
         if mode not in ['annotation', 'view', 'connection']:
             return
 
+        old_mode = self.app_mode
         self.app_mode = mode
+        if old_mode != mode:
+            self._log(lambda: self._emit(ModeChanged(old=old_mode, new=mode)))
         self.gui.text(f"Mode changed to: {mode}")
 
         if mode in ['view', 'connection']:
@@ -944,7 +975,10 @@ class MainController():
             self._refresh_possible_connections_ui(self.curr_object)
 
     def set_selection_tool(self, tool: str):
+        old_tool = self.selection_tool
         self.selection_tool = tool
+        if old_tool != tool:
+            self._log(lambda: self._emit(ToolChanged(old=old_tool, new=tool)))
         self.gui.text(f"Selection tool: {tool}")
 
     def on_bbox_complete(self, x1, y1, x2, y2):
@@ -1228,11 +1262,18 @@ class MainController():
             self.active_model_name = 'SAM2'
             self.gui.text("Model changed to: SAM 2 (Remote API)")
 
-    def hit_number_key(self, number: int):
+    def hit_number_key(self, number: int, *, origin: str = 'other'):
+        # origin (key | list | dial | pick | auto) is only read by the event log; keyword-only so
+        # no Qt signal argument can land in it
         number = int(number)
 
         if number == self.curr_object:
             return
+
+        old_object = self.curr_object
+        self._log(lambda: self._emit(ObjectSelected(
+            old=int(old_object), new=number, origin=origin,
+            source='auto' if origin == 'auto' else 'user')))
 
         if hasattr(self.click_ctrl, 'reset_context'):
             self.click_ctrl.reset_context()
@@ -1276,7 +1317,7 @@ class MainController():
                 return
 
             self.gui.text(f"Object {target_object} selected by click.")
-            self.hit_number_key(target_object)
+            self.hit_number_key(target_object, origin='pick')
             return
 
         if action == 'track_negative':
@@ -1506,6 +1547,9 @@ class MainController():
         self.res_man.save_mask(self.curr_ti, self.curr_mask)
 
     def on_slider_update(self):
+        # audit: a stroke still open when the frame changes ends here, on the old frame's mask
+        if self._event_stroke is not None:
+            self._log(lambda: self._close_brush_stroke('frame_change'))
         # 1. Captura para onde o slider foi movido
         target_ti = self.gui.tl_slider.value()
 
@@ -1827,7 +1871,7 @@ class MainController():
                                 print(f"DEBUG: curr_prob.shape APÓS expansão: {self.curr_prob.shape}")
                                 
                                 # Atualiza metadados
-                                self.on_add_object()
+                                self.on_add_object(origin='auto')
                                 
                                 # Proteger os objetos durante a auto-adição YOLO na propagação
                                 other_objs_mask = torch.zeros_like(mask_tensor, dtype=torch.bool).squeeze()
@@ -1865,7 +1909,7 @@ class MainController():
                 if stop_propagation:
                     self.propagating = False
                     self.gui.text(f"Paused for new object {self.num_objects}.")
-                    self.hit_number_key(self.num_objects)
+                    self.hit_number_key(self.num_objects, origin='auto')
                     print(f"DEBUG: Propagação pausada no frame {self.curr_ti}")
                     break
 
@@ -2274,7 +2318,7 @@ class MainController():
 
     def on_object_dial_change(self):
         object_id = self.gui.object_dial.value()
-        self.hit_number_key(object_id)
+        self.hit_number_key(object_id, origin='dial')
 
     def on_fps_dial_change(self):
         self.output_fps = self.gui.fps_dial.value()
@@ -2282,7 +2326,9 @@ class MainController():
     def on_bitrate_dial_change(self):
         self.output_bitrate = self.gui.bitrate_dial.value()
 
-    def on_add_object(self):
+    def on_add_object(self, *, origin: str = 'user'):
+        # origin ('user' | 'auto' for YOLO flows) is only read by the event log; keyword-only so
+        # clicked(bool) cannot land in it
         self.reset_this_interaction(cause='add_object') # Clear pending clicks
 
         if hasattr(self.click_ctrl, 'reset_context'):
@@ -2292,6 +2338,8 @@ class MainController():
         self.cfg['num_objects'] = self.num_objects # Update config
         self.gui.object_dial.setMaximum(self.num_objects) # Update UI
         self.res_man.add_object_directory(self.num_objects) # Create dir
+        if origin == 'user':  # YOLO-added objects are logged as deprecated_feature_used
+            self._log(lambda: self._emit(ObjectAdded(obj=int(self.num_objects))))
 
         # Resize probability tensor
         if self.curr_prob is not None:
@@ -2305,7 +2353,7 @@ class MainController():
             pass
 
         self.gui.text(f"Added new object. Total objects: {self.num_objects}")
-        self.hit_number_key(self.num_objects) # Switch to it
+        self.hit_number_key(self.num_objects, origin='auto') # Switch to it
 
     def on_label_changed(self):
         new_label = self.gui.object_label_edit.text()
@@ -2835,7 +2883,7 @@ class MainController():
                 self.gui.text("Background clicked — no object selected.")
                 return
             self.gui.text(f"Base object changed to ID {target}.")
-            self.hit_number_key(target)
+            self.hit_number_key(target, origin='pick')
 
         elif action == 'left':
             if target == 0:

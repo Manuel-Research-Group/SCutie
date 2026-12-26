@@ -22,6 +22,7 @@ from gui.object_panel import ObjectPanel, swatch_icon
 from gui.screenshot import native_marker_scale, screenshot_paths
 from gui.settings_dialog import SettingsDialog
 from gui.theme import TOKENS, load_theme, save_theme, stylesheet
+from gui.event_log.brush_size import BrushSizeLog, DEBOUNCE_MS
 
 class OverlayCanvas(QLabel):
     def __init__(self, controller):
@@ -242,6 +243,7 @@ class GUI(QWidget):
         # callbacks to be set by the controller
         self.on_mouse_motion_xy = None
         self.click_fn = None
+        self._event_brush_size = None  # BrushSizeLog, created on first logged change; log only
 
         self.controller = controller
         self.cfg = cfg
@@ -765,7 +767,8 @@ class GUI(QWidget):
         # --- inspector
         self.object_panel = ObjectPanel()
         self.object_panel.setFixedWidth(290)
-        self.object_panel.object_activated.connect(controller.hit_number_key)
+        self.object_panel.object_activated.connect(
+            functools.partial(controller.hit_number_key, origin='list'))
         self.object_panel.connect_requested.connect(self._connect_from_list)
         self.object_panel.new_button.clicked.connect(self.add_object_button.click)
 
@@ -906,7 +909,7 @@ class GUI(QWidget):
 
         # Objects shortcuts
         for i in range(1, controller.num_objects + 1):
-            QShortcut(QKeySequence(str(i)), self).activated.connect(functools.partial(controller.hit_number_key, i))
+            QShortcut(QKeySequence(str(i)), self).activated.connect(functools.partial(controller.hit_number_key, i, origin='key'))
 
         # next/prev frame shortcuts
         QShortcut(QKeySequence(Qt.Key.Key_Left), self).activated.connect(controller.on_prev_frame)
@@ -1076,6 +1079,7 @@ class GUI(QWidget):
         self.object_panel.conn_count.setText(f"{self._conn_total} / {self.conn_max_spinbox.value()}")
 
     def _change_brush_size(self, delta: int):
+        old_size = self.controller.brush_size  # audit only
         new_val = max(1, min(200, self.brush_size_dial.value() + delta))
         self.brush_size_dial.blockSignals(True)
         self.brush_size_dial.setValue(new_val)
@@ -1083,6 +1087,18 @@ class GUI(QWidget):
         self._sync_brush_slider(new_val)
         self.controller.brush_size = new_val
         self.text(f"Brush: {new_val}px")
+        self.controller._log(lambda: self._event_brush_log().key_changed(old_size, new_val))
+
+    def _event_brush_log(self) -> BrushSizeLog:
+        """Audit only: the debounced brush_size_changed emitter (built on first use)."""
+        if self._event_brush_size is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(DEBOUNCE_MS)
+            brush_log = BrushSizeLog(self.controller._emit, timer)
+            timer.timeout.connect(lambda: self.controller._log(brush_log.flush))
+            self._event_brush_size = brush_log
+        return self._event_brush_size
 
     def toggle_mode_ui(self, mode: str):
         is_annotation = (mode == 'annotation')
@@ -1200,8 +1216,11 @@ class GUI(QWidget):
         return x, y
 
     def on_brush_size_change(self):
+        old_size = self.controller.brush_size  # audit only
         self.controller.brush_size = self.brush_size_dial.value()
         self.text(f"Brush size changed to: {self.controller.brush_size}")
+        self.controller._log(lambda: self._event_brush_log().dial_changed(
+            old_size, self.controller.brush_size))
 
     def resizeEvent(self, event):
         self.controller.show_current_frame()
