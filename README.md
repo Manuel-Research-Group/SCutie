@@ -235,6 +235,7 @@ Depois do publish, ainda no Colmap, ligue a reconstrução (`sparse`/`dense`):
 ```bash
 cd ../Colmap && make clone-recon-data src=iph_solo_superior_ds15 dest=<name>
 ```
+
 ## Event log (registro de anotação)
 
 O SCutie grava um registro de auditoria da anotação em `workspaces/<nome>/events.jsonl` (uma

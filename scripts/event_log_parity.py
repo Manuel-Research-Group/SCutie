@@ -11,8 +11,10 @@ reset do objeto num quadro e troca de quadro. Depois compara byte a byte todos o
 workspaces, exceto events.jsonl e provenance.json, e mede o custo do log (cliques, emit e
 quadros de propagação). Métricas por execução ficam em <out>/<nome>.metrics.json.
 
-O diretório de origem só é lido. Sai com 1 se off_a vs on tiver diff em algum arquivo que não
-difere também em off_a vs off_b.
+O diretório de origem só é lido. Só apaga em <out> workspaces que ele mesmo criou (arquivo
+.event_log_parity). Sai com 1 se off_a vs on tiver diff em algum arquivo que não difere também em
+off_a vs off_b, ou se a sessão não produziu dados (sem máscaras, sem clicks.json, propagação parada,
+reset sem efeito, log ausente ou inválido na execução ligada ou presente nas desligadas).
 """
 import argparse
 import hashlib
@@ -26,6 +28,7 @@ import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXCLUDED = {'events.jsonl', 'provenance.json'}
+MARKER = '.event_log_parity'  # marca os workspaces criados por este script (só esses são apagados)
 RUNS = (('off_a', False), ('off_b', False), ('on', True))
 
 # sequência fixa (coordenadas de imagem; quadros 1920x1080)
@@ -165,7 +168,10 @@ def _run_child(ws: str, log_on: bool, metrics_path: str) -> None:
 
     ex.gui.tl_slider.setValue(RESET_FRAME)
     sync()
+    reset_obj = ex.curr_object
+    reset_before = int(np.count_nonzero(ex.curr_mask == reset_obj))
     ex.on_reset_object()
+    reset_px_removed = reset_before - int(np.count_nonzero(ex.curr_mask == reset_obj))
     sync()
     ex.gui.tl_slider.setValue(FINAL_FRAME)
     sync()
@@ -175,6 +181,7 @@ def _run_child(ws: str, log_on: bool, metrics_path: str) -> None:
     metrics = {'bus_active': log_active, 'log_on': log_on,
                'click_ms': click_ms, 'brush_ms': brush_ms, 'finish_brush_ms': finish_ms,
                'propagation_wall_ms': prop_ms, 'propagated_frames': n_prop,
+               'reset_px_removed': reset_px_removed,
                'emit_ms': emit_ms, 'audit_ms': audit_ms, 'final_frame': int(ex.curr_ti)}
     with open(metrics_path, 'w', encoding='utf-8') as fh:
         json.dump(metrics, fh, indent=1)
@@ -186,8 +193,13 @@ def _run_child(ws: str, log_on: bool, metrics_path: str) -> None:
 
 def _prepare(images: str, ws: str, n_frames: int) -> None:
     if os.path.exists(ws):
+        if not os.path.isfile(os.path.join(ws, MARKER)):
+            sys.exit(f'{ws} exists and was not created by this script (no {MARKER}); '
+                     'refusing to delete it — choose another --out')
         shutil.rmtree(ws)
     os.makedirs(os.path.join(ws, 'images'))
+    with open(os.path.join(ws, MARKER), 'w', encoding='utf-8') as fh:
+        fh.write('created by scripts/event_log_parity.py\n')
     names = sorted(n for n in os.listdir(images)
                    if n.lower().endswith(('.jpg', '.jpeg', '.png')))[:n_frames]
     if len(names) < RESET_FRAME + 1:
@@ -206,6 +218,70 @@ def _propagation_frame_ms(ws: str) -> list:
             if env.get('event') == 'propagation_frame':
                 out.append(float(env['data']['ms']))
     return out
+
+
+def workspace_facts(ws: str, metrics: dict) -> dict:
+    """O que a verificação precisa saber de uma execução (lê só o workspace e as métricas)."""
+    mask_dir = os.path.join(ws, 'masks')
+    events = os.path.join(ws, 'events.jsonl')
+    facts = {
+        'log_on': bool(metrics['log_on']),
+        'n_masks': (sum(1 for n in os.listdir(mask_dir) if n.endswith('.png'))
+                    if os.path.isdir(mask_dir) else 0),
+        'clicks_json': os.path.isfile(os.path.join(ws, 'clicks.json')),
+        'propagated_frames': int(metrics['propagated_frames']),
+        'final_frame': int(metrics['final_frame']),
+        'reset_px_removed': int(metrics['reset_px_removed']),
+        'events_exists': os.path.exists(events),
+        'provenance_exists': os.path.exists(os.path.join(ws, 'provenance.json')),
+        'events_lines': 0, 'events_invalid': 0,
+    }
+    if facts['events_exists']:
+        with open(events, encoding='utf-8', errors='replace') as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                facts['events_lines'] += 1
+                try:
+                    json.loads(line)
+                except ValueError:
+                    facts['events_invalid'] += 1
+    return facts
+
+
+def verdict(base: list, test: list, facts: dict) -> list:
+    """Falhas (lista vazia = paridade ok). base/test: diffs off_a×off_b e off_a×on.
+
+    Além dos diffs, exige que a sessão tenha de fato produzido dados em cada execução, para o
+    0 diffs não passar no vazio, e que o log exista só na execução ligada.
+    """
+    failures = []
+    # GPU não determinística: on só pode diferir de off_a onde off_b também difere
+    extra = sorted(set(test) - set(base))
+    if extra:
+        failures.append(f'on differs from off_a beyond off_b: {extra}')
+    for name, f in facts.items():
+        if f['n_masks'] < 1:
+            failures.append(f'{name}: no masks/*.png')
+        if not f['clicks_json']:
+            failures.append(f'{name}: no clicks.json')
+        if f['propagated_frames'] <= 0:
+            failures.append(f'{name}: propagation did not advance')
+        if f['final_frame'] != FINAL_FRAME:
+            failures.append(f'{name}: final frame {f["final_frame"]} != {FINAL_FRAME}')
+        if f['reset_px_removed'] <= 0:
+            failures.append(f'{name}: reset removed no pixels')
+        if f['log_on']:
+            if not f['events_exists'] or f['events_lines'] == 0:
+                failures.append(f'{name}: events.jsonl missing or empty')
+            elif f['events_invalid']:
+                failures.append(f'{name}: {f["events_invalid"]} invalid events.jsonl lines')
+        else:
+            if f['events_exists']:
+                failures.append(f'{name}: events.jsonl written with the log off')
+            if f['provenance_exists']:
+                failures.append(f'{name}: provenance.json written with the log off')
+    return failures
 
 
 def _cost(metrics: dict, out: str) -> dict:
@@ -273,9 +349,16 @@ def main(argv=None) -> int:
     print(f'off_a vs on: {len(test)} diffs')
     for rel, kind in test:
         print(f'  {kind}: {rel}')
+    facts = {name: workspace_facts(os.path.join(out, name), metrics[name]) for name, _ in RUNS}
+    failures = verdict(base, test, facts)
+    print(json.dumps({'facts': facts}, indent=1))
+    for msg in failures:
+        print(f'FAIL: {msg}')
+    print('PARITY: FAIL' if failures else 'PARITY: OK')
+    if failures:
+        return 1
     print(json.dumps({'cost': _cost(metrics, out)}, indent=1))
-    # GPU não determinística: on só pode diferir de off_a onde off_b também difere
-    return 1 if set(test) - set(base) else 0
+    return 0
 
 
 if __name__ == '__main__':
