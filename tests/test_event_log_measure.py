@@ -101,3 +101,34 @@ print(json.dumps(got))
 ''')
     assert out['7'] == {'area_before': 0, 'area_after': 0, 'iou': None}
     assert out['1']['area_before'] > 0
+
+
+SUPPRESSED = '''
+import json
+import numpy as np
+from gui.event_log import measure
+# prev: bg + 3 objects, 2x3 image; obj 1 at (0,0); obj 2 at (0,1),(0,2); obj 3 at (1,2)
+prev = np.zeros((4, 2, 3), dtype=np.float32)
+prev[1, 0, 0] = 1; prev[2, 0, 1] = 1; prev[2, 0, 2] = 1; prev[3, 1, 2] = 1
+prev[0] = 1 - prev[1:].sum(0)
+raw = np.array([[0.9, 0.9, 0.2], [0.8, 0.6, 0.7]], dtype=np.float32)  # model output for obj 2
+keep = (prev.copy(), raw.copy())
+out = [measure.suppressed_other_px(raw, prev, 2), measure.suppressed_other_px(raw[None], prev, 1)]
+assert np.array_equal(prev, keep[0]) and np.array_equal(raw, keep[1])
+try:
+    import torch
+    t = [measure.suppressed_other_px(torch.from_numpy(raw), torch.from_numpy(prev), 2),
+         measure.suppressed_other_px(torch.from_numpy(raw)[None], torch.from_numpy(prev), 1)]
+except ImportError:
+    t = out
+assert all(type(v) is int for v in out + t)
+print(json.dumps({'np': out, 'torch': t}))
+'''
+
+
+def test_suppressed_other_px_numpy_and_torch():
+    out = run_real(SUPPRESSED)
+    # target 2: raw>0.5 at (0,0),(0,1),(1,0),(1,1),(1,2); others (1, 3) own (0,0),(1,2) -> 2
+    # target 1: others (2, 3) own (0,1),(0,2),(1,2); raw>0.5 there at (0,1),(1,2) -> 2
+    assert out['np'] == [2, 2]
+    assert out['torch'] == out['np']

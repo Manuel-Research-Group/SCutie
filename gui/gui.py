@@ -1359,6 +1359,9 @@ class GUI(QWidget):
 
         if self.is_pos_out_of_bound(event.position().x(), event.position().y()):
             #self.text("DEBUG: Clique ignorado (Fora dos limites da imagem).")
+            self.controller._log(lambda: self.controller._click_ignored(
+                'out_of_bounds', *self.pixel_pos_to_image_pos(event.position().x(),
+                                                              event.position().y())))
             return
 
         # -------------------------------------------------------------------------

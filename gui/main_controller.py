@@ -37,6 +37,7 @@ from cotracker.predictor import CoTrackerPredictor
 import shutil
 import sys
 import platform
+import time
 from PySide6.QtWidgets import QMessageBox
 from PySide6.QtCore import QTimer
 
@@ -46,7 +47,8 @@ from PySide6.QtCore import Qt
 from gui.event_log import measure
 from gui.event_log.bus import EventBus
 from gui.event_log.events import (Event, SessionStart, SessionEnd, ModelActivated, AppFocus,
-                                  MaskFirstSeen)
+                                  MaskFirstSeen, Click, ClickSessionStart, ClickSessionEnd,
+                                  ClickIgnored, BboxDrawn, AutoNegativeAnchors)
 from gui.event_log.models import ModelDescriptor, describe_cutie
 from gui.event_log.session import (should_activate, new_session_id, git_info, log_continuity,
                                    count_mask_pngs)
@@ -67,6 +69,8 @@ class MainController():
         self.provenance: Optional[ProvenanceTracker] = None
         self._recorder: Optional[JsonlRecorder] = None
         self._model_ids: Dict[str, str] = {}
+        self._event_click_session: Optional[dict] = None  # {obj, frame, n_clicks}; log only
+        self._event_click_via = 'direct'  # 'bbox_center' while on_bbox_complete clicks; log only
 
         # setting up the workspace
         if cfg["workspace"] is None:
@@ -246,6 +250,73 @@ class MainController():
 
     def _emit(self, event: Event) -> None:
         self.bus.emit(event)
+
+    def _log_capture(self, fn):
+        """Like ``_log`` but returns ``fn()``; None when inactive (fn not called) or on error."""
+        if not self.bus.active:
+            return None
+        try:
+            return fn()
+        except Exception as e:
+            self.bus.report_error(f'event log capture failed: {e!r}')
+            return None
+
+    # ---- clicks (call via _log / _log_capture) ----
+    def _click_ignored(self, reason: str, x, y) -> None:
+        self._emit(ClickIgnored(reason=reason, x=float(x), y=float(y)))
+
+    def _start_click_session(self, obj: int, frame: int) -> None:
+        self._end_click_session('other')  # defensive: an end the log did not see
+        self._event_click_session = {'obj': int(obj), 'frame': int(frame), 'n_clicks': 0}
+        self._emit(ClickSessionStart(obj=int(obj), frame=int(frame)))
+
+    def _end_click_session(self, cause: str) -> None:
+        session = self._event_click_session
+        if session is None:
+            return
+        self._event_click_session = None
+        self._emit(ClickSessionEnd(cause=cause, **session))
+
+    def _click_before(self) -> dict:
+        obj, frame = int(self.curr_object), int(self.curr_ti)
+        return {'obj': obj, 'frame': frame,
+                'area_before': int(np.count_nonzero(self.curr_mask == obj))}
+
+    def _click_after_model(self, obj: int) -> dict:
+        """Measures on the clicker output before the polyline barrier (reads only)."""
+        area = int(np.count_nonzero(torch_prob_to_numpy_mask(self.interacted_prob) == obj))
+        try:
+            it = self.interaction
+            suppressed = measure.suppressed_other_px(it.obj_mask, it.prev_mask, it.tar_obj)
+        except Exception:
+            suppressed = None
+        return {'area_after_model': area, 'suppressed_other_px': suppressed}
+
+    def _emit_click(self, before: Optional[dict], after_model: Optional[dict], x, y,
+                    positive: bool, latency_ms: float, new_session: bool) -> None:
+        if before is None:
+            return
+        obj, frame = before['obj'], before['frame']
+        session = self._event_click_session
+        if session is None or (session['obj'], session['frame']) != (obj, frame):
+            self._start_click_session(obj, frame)
+            session = self._event_click_session
+        idx = session['n_clicks']
+        session['n_clicks'] += 1
+        area_before = before['area_before']
+        kind = (self.provenance.classify_click(frame, obj, had_mask=area_before > 0)
+                if self.provenance is not None else 'other')
+        after_model = after_model or {'area_after_model': None, 'suppressed_other_px': None}
+        self._emit(Click(
+            obj=obj, frame=frame, x=float(x), y=float(y), positive=bool(positive),
+            session_click_idx=idx, kind=kind, latency_ms=float(latency_ms),
+            area_before=area_before, area_after_model=after_model['area_after_model'],
+            area_after_barrier=int(np.count_nonzero(self.curr_mask == obj)),
+            suppressed_other_px=after_model['suppressed_other_px'], via=self._event_click_via))
+        if new_session:
+            count = sum(1 for (t, _, _) in self.negative_anchors.get(obj, []) if t == frame)
+            if count:
+                self._emit(AutoNegativeAnchors(obj=obj, frame=frame, count=count))
 
     def _init_event_log(self) -> None:
         """Activate the event log if allowed; otherwise leave the workspace untouched."""
@@ -864,7 +935,7 @@ class MainController():
         self.gui.text(f"Mode changed to: {mode}")
 
         if mode in ['view', 'connection']:
-            self.reset_this_interaction()
+            self.reset_this_interaction(cause='mode_change')
 
         self.gui.toggle_mode_ui(mode)
 
@@ -881,6 +952,9 @@ class MainController():
         Chamado quando o usuário solta o mouse após desenhar um retângulo.
         Converte a caixa em um clique no centro.
         """
+        self._log(lambda: self._emit(BboxDrawn(
+            x1=float(x1), y1=float(y1), x2=float(x2), y2=float(y2),
+            discarded=bool(abs(x2 - x1) < 2 or abs(y2 - y1) < 2))))
         # Evita caixas muito pequenas (cliques acidentais arrastados)
         if abs(x2 - x1) < 2 or abs(y2 - y1) < 2:
             return
@@ -893,7 +967,11 @@ class MainController():
 
         # Envia como um clique esquerdo (positivo)
         # Reutiliza a lógica existente de clique
-        self.click_fn('left', center_x, center_y)
+        self._event_click_via = 'bbox_center'
+        try:
+            self.click_fn('left', center_x, center_y)
+        finally:
+            self._event_click_via = 'direct'
 
     def get_object_info_at(self, x: float, y: float) -> str:
         """
@@ -1177,6 +1255,7 @@ class MainController():
 
     def click_fn(self, action: Literal['left', 'right', 'middle', 'pick'], x: int, y: int):
         if self.propagating:
+            self._log(lambda: self._click_ignored('propagating', x, y))
             return
 
         if self.app_mode == 'connection':
@@ -1185,6 +1264,7 @@ class MainController():
 
         if self.app_mode == 'view':
             if action in ['left', 'right']:
+                self._log(lambda: self._click_ignored('view_mode', x, y))
                 self.gui.text("Editing is locked in this mode.")
                 return
 
@@ -1226,14 +1306,20 @@ class MainController():
                 is_new_interaction = (last_interaction is None or last_interaction.tar_obj != self.curr_object)
                 
                 if is_new_interaction:
+                    if last_interaction is not None:
+                        self._log(lambda: self._end_click_session('object_change'))
                     self.complete_interaction()
                     self.click_ctrl.unanchor()
                     new_interaction = ClickInteraction(image, self.curr_prob, (self.h, self.w),
                                                        self.click_ctrl, self.curr_object)
                     self.interaction = new_interaction
+                    self._log(lambda: self._start_click_session(self.curr_object, self.curr_ti))
 
+                event_before = self._log_capture(self._click_before)
+                t_push = time.perf_counter()
                 # 1. Aplica o seu clique atual (ex: Botão Esquerdo no cano)
                 self.interaction.push_point(x, y, is_neg=(action == 'right'))
+                t_pushed = time.perf_counter()
 
                 # Persiste o clique real do usuário. Fica ANTES da injeção de
                 # âncoras da polyline abaixo — âncoras não são cliques reais e
@@ -1241,6 +1327,7 @@ class MainController():
                 self.record_click(self.curr_object, self.curr_ti, x, y,
                                   is_neg=(action == 'right'), dims=[self.h, self.w])
 
+                t_predict = time.perf_counter()
                 # 2. INJEÇÃO INTELIGENTE: Passa os vértices da polyline deste
                 # objeto para o RITM como cliques negativos (hints de limite).
                 if is_new_interaction:
@@ -1250,6 +1337,9 @@ class MainController():
                             self.interaction.push_point(ax, ay, is_neg=True)
 
                 self.interacted_prob = self.interaction.predict().to(self.device, non_blocking=True)
+                t_predicted = time.perf_counter()
+                event_after_model = self._log_capture(
+                    lambda: self._click_after_model(self.curr_object))
                 
                 # ==========================================================
                 # 3. BARREIRA GEOMÉTRICA (POLYLINE — CRITÉRIO DE ISOLAMENTO)
@@ -1266,6 +1356,10 @@ class MainController():
 
                 self.update_interacted_mask()
                 self.update_gpu_gauges()
+                self._log(lambda: self._emit_click(
+                    event_before, event_after_model, x, y, positive=(action == 'left'),
+                    latency_ms=1000 * ((t_pushed - t_push) + (t_predicted - t_predict)),
+                    new_session=is_new_interaction))
 
         '''
         with autocast(self.device, enabled=(self.amp and self.device == 'cuda')):
@@ -1429,7 +1523,7 @@ class MainController():
             if hasattr(self.click_ctrl, 'reset_context'):
                 self.click_ctrl.reset_context()
 
-            self.reset_this_interaction()
+            self.reset_this_interaction(cause='frame_change')
             
             self.curr_ti = target_ti
             
@@ -1585,7 +1679,7 @@ class MainController():
             self.curr_mask = torch_prob_to_numpy_mask(self.curr_prob)
             
             self.interacted_prob = None
-            self.reset_this_interaction()
+            self.reset_this_interaction(cause='propagation')
             self.show_current_frame(fast=True, invalid_soft_mask=True)
 
             self.propagating = True
@@ -2115,6 +2209,7 @@ class MainController():
         if self.interacted_prob is None:
             self.load_current_image_mask()
         else:
+            self._log(lambda: self._end_click_session('commit'))
             self.complete_interaction()
             self.update_interacted_mask()
 
@@ -2188,7 +2283,7 @@ class MainController():
         self.output_bitrate = self.gui.bitrate_dial.value()
 
     def on_add_object(self):
-        self.reset_this_interaction() # Clear pending clicks
+        self.reset_this_interaction(cause='add_object') # Clear pending clicks
 
         if hasattr(self.click_ctrl, 'reset_context'):
             self.click_ctrl.reset_context()
@@ -2230,7 +2325,9 @@ class MainController():
         self.show_current_frame()
         self.curr_frame_dirty = False
 
-    def reset_this_interaction(self):
+    def reset_this_interaction(self, cause: str = 'other'):
+        # cause is only read by the event log (click_session_end)
+        self._log(lambda: self._end_click_session(cause))
         self.complete_interaction()
         self.interacted_prob = None
         if self.click_ctrl is not None:
@@ -2242,7 +2339,7 @@ class MainController():
             self.curr_prob.fill_(0)
         self.curr_frame_dirty = True
         self.save_current_mask()
-        self.reset_this_interaction()
+        self.reset_this_interaction(cause='reset_mask')
         self.show_current_frame()
 
     def on_reset_object(self):
@@ -2251,7 +2348,7 @@ class MainController():
             self.curr_prob[self.curr_object] = 0
         self.curr_frame_dirty = True
         self.save_current_mask()
-        self.reset_this_interaction()
+        self.reset_this_interaction(cause='reset_object')
         self.show_current_frame()
 
     def on_remove_object_all_frames(self):

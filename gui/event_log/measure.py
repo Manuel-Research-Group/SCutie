@@ -87,3 +87,16 @@ def object_changes(before, after: np.ndarray, objs: list) -> dict:
         out[o] = {'area_before': ab, 'area_after': aa,
                   'iou': inter / union if union else None}
     return out
+
+
+def suppressed_other_px(obj_prob, prev_prob, tar_obj: int) -> int:
+    """Pixels the raw clicker output gave ``tar_obj`` (> 0.5) that another object already owned.
+
+    Mirrors the protection rule in ``ClickInteraction.predict``: ``prev_prob`` is the K+1 channel
+    prob map the interaction started from. Works on numpy arrays and torch tensors alike; inputs
+    are not modified.
+    """
+    others = prev_prob[1:] > 0.5
+    others[int(tar_obj) - 1] = False
+    others = others.any(0)
+    return int(((obj_prob.reshape(others.shape) > 0.5) & others).sum())

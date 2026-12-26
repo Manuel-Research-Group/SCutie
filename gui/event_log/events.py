@@ -1,5 +1,5 @@
 from dataclasses import asdict, dataclass
-from typing import ClassVar
+from typing import ClassVar, Optional
 
 
 @dataclass(kw_only=True)
@@ -62,3 +62,66 @@ class MaskFirstSeen(Event):
     source: str = 'auto'
     frame: int
     objs: list
+
+
+@dataclass(kw_only=True)
+class Click(Event):
+    """One real user click (anchors injected afterwards are AutoNegativeAnchors)."""
+    NAME: ClassVar[str] = 'click'
+    obj: int
+    frame: int
+    x: float
+    y: float
+    positive: bool
+    session_click_idx: int  # 0-based index within the click session
+    kind: str  # first_annotation | correction_of_propagated | refinement | other
+    latency_ms: float  # push_point + predict wall time
+    area_before: int
+    area_after_model: Optional[int]  # before the polyline barrier
+    area_after_barrier: int
+    suppressed_other_px: Optional[int]  # raw model px for obj dropped because another obj owns them
+    via: str  # direct | bbox_center
+
+
+@dataclass(kw_only=True)
+class ClickSessionStart(Event):
+    NAME: ClassVar[str] = 'click_session_start'
+    obj: int
+    frame: int
+
+
+@dataclass(kw_only=True)
+class ClickSessionEnd(Event):
+    NAME: ClassVar[str] = 'click_session_end'
+    obj: int
+    frame: int
+    cause: str
+    n_clicks: int
+
+
+@dataclass(kw_only=True)
+class ClickIgnored(Event):
+    NAME: ClassVar[str] = 'click_ignored'
+    reason: str  # propagating | view_mode | out_of_bounds
+    x: float
+    y: float
+
+
+@dataclass(kw_only=True)
+class BboxDrawn(Event):
+    NAME: ClassVar[str] = 'bbox_drawn'
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    discarded: bool  # < 2 px on either side: no click follows
+
+
+@dataclass(kw_only=True)
+class AutoNegativeAnchors(Event):
+    """Polyline vertices pushed to the clicker as negative clicks at a session's first click."""
+    NAME: ClassVar[str] = 'auto_negative_anchors'
+    source: str = 'auto'
+    obj: int
+    frame: int
+    count: int
