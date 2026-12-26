@@ -31,6 +31,7 @@ class SessionStart(Event):
     n_masks_existing: int
     n_click_frames_existing: int
     scale_factor: float
+    max_mask_minus_log_s: Optional[float] = None  # newest mask mtime - log mtime at startup
 
 
 @dataclass(kw_only=True)

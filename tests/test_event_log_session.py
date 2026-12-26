@@ -130,3 +130,51 @@ def test_describe_cutie_plain_sequences(tmp_path):
     d = models.describe_cutie({'weights': str(w), 'model': {'dims': _Seq(1, 2)}}, 'cpu')
     assert d.config['model']['dims'] == [1, 2]
     json.dumps(d.to_dict())
+
+
+def test_log_continuity_tolerates_late_async_saves(tmp_path):
+    log = tmp_path / 'events.jsonl'
+    log.write_text('')
+    m = tmp_path / '00000.png'
+    m.write_bytes(b'x')
+    os.utime(log, (1000, 1000))
+    os.utime(m, (1030, 1030))  # within the 30 s tolerance
+    assert session.log_continuity(str(log), str(tmp_path)) == 'continued'
+    assert session.max_mask_minus_log_s(str(log), str(tmp_path)) == 30.0
+    os.utime(m, (1031, 1031))
+    assert session.log_continuity(str(log), str(tmp_path)) == 'gap'
+    os.utime(m, (400, 400))
+    assert session.max_mask_minus_log_s(str(log), str(tmp_path)) == -600.0
+
+
+def test_max_mask_minus_log_none_without_log_or_masks(tmp_path):
+    log = tmp_path / 'events.jsonl'
+    assert session.max_mask_minus_log_s(str(log), str(tmp_path)) is None
+    log.write_text('')
+    assert session.max_mask_minus_log_s(str(log), str(tmp_path)) is None
+
+
+def _git_repo(tmp_path):
+    import subprocess
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    run = lambda *a: subprocess.run(['git', '-C', str(repo), *a], check=True,
+                                    capture_output=True)
+    run('init', '-q')
+    (repo / 'a.txt').write_text('a')
+    run('add', 'a.txt')
+    run('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'init')
+    return repo
+
+
+def test_git_info_untracked_only_has_status_hash(tmp_path):
+    repo = _git_repo(tmp_path)
+    clean = session.git_info(str(repo))
+    assert clean['dirty'] is False and clean['status_sha256'] is None
+    (repo / 'new1.py').write_text('x')
+    one = session.git_info(str(repo))
+    assert one['dirty'] is True and one['status_sha256'] is not None
+    (repo / 'new2.py').write_text('x')
+    two = session.git_info(str(repo))
+    assert one['diff_sha256'] == two['diff_sha256']  # untracked files are not in `git diff`
+    assert one['status_sha256'] != two['status_sha256']

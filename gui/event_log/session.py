@@ -3,6 +3,7 @@ import hashlib
 import os
 import subprocess
 import uuid
+from typing import Optional
 
 
 def _mask_pngs(mask_dir: str) -> list:
@@ -49,22 +50,44 @@ def _git(repo_dir: str, *args: str) -> bytes:
 
 
 def git_info(repo_dir: str) -> dict:
+    """HEAD, dirty flag, sha256 of ``git diff HEAD`` and of ``git status --porcelain``.
+
+    ``status_sha256`` also covers untracked files, which ``git diff`` does not show.
+    """
     try:
         commit = _git(repo_dir, 'rev-parse', 'HEAD').decode().strip()
-        dirty = bool(_git(repo_dir, 'status', '--porcelain').strip())
-        diff = None
+        status = _git(repo_dir, 'status', '--porcelain')
+        dirty = bool(status.strip())
+        diff = status_hash = None
         if dirty:
             diff = hashlib.sha256(_git(repo_dir, 'diff', 'HEAD')).hexdigest()
-        return {'commit': commit, 'dirty': dirty, 'diff_sha256': diff}
+            status_hash = hashlib.sha256(status).hexdigest()
+        return {'commit': commit, 'dirty': dirty, 'diff_sha256': diff,
+                'status_sha256': status_hash}
     except Exception as e:
         return {'commit': None, 'error': str(e)}
 
 
+# Mask saves run on daemon threads and can land after the last event; copies (cp -r) also shift
+# mtimes. Only a mask newer than the log by more than this counts as a possible unlogged edit.
+CONTINUITY_TOLERANCE_S = 30.0
+
+
+def max_mask_minus_log_s(events_path: str, mask_dir: str) -> Optional[float]:
+    """Newest mask mtime minus events.jsonl mtime (s); None without a log or without masks."""
+    if not os.path.isfile(events_path):
+        return None
+    masks = [os.path.getmtime(p) for p in _mask_pngs(mask_dir)]
+    if not masks:
+        return None
+    return round(max(masks) - os.path.getmtime(events_path), 3)
+
+
 def log_continuity(events_path: str, mask_dir: str) -> str:
+    """'new' (no log), 'gap' (a mask is newer than the log beyond the tolerance) or 'continued'."""
     if not os.path.isfile(events_path):
         return 'new'
-    log_mtime = os.path.getmtime(events_path)
-    for p in _mask_pngs(mask_dir):
-        if os.path.getmtime(p) > log_mtime:
-            return 'gap'
+    offset = max_mask_minus_log_s(events_path, mask_dir)
+    if offset is not None and offset > CONTINUITY_TOLERANCE_S:
+        return 'gap'
     return 'continued'

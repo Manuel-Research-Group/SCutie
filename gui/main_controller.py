@@ -62,7 +62,7 @@ from gui.event_log.brush_size import BrushSizeLog
 from gui.event_log.stroke import StrokeAccumulator
 from gui.event_log.models import ModelDescriptor, describe_cutie
 from gui.event_log.session import (should_activate, new_session_id, git_info, log_continuity,
-                                   count_mask_pngs)
+                                   max_mask_minus_log_s, count_mask_pngs)
 from gui.event_log.listeners.jsonl_recorder import JsonlRecorder
 from gui.event_log.listeners.provenance import ProvenanceTracker
 
@@ -387,6 +387,8 @@ class MainController():
         self._emit(FrameChanged(from_frame=int(from_frame), to_frame=int(target_ti),
                                 left_dirty=bool(self.curr_frame_dirty),
                                 origin=self._event_frame_origin or 'slider'))
+        if self.provenance is not None:  # checkpoint (save() writes only when dirty)
+            self.provenance.save()
 
     def _set_frame_via(self, origin: str, value: int, from_frame: Optional[int] = None) -> None:
         """tl_slider.setValue(value) with the frame_changed origin set around it (log only)."""
@@ -568,6 +570,8 @@ class MainController():
             run_id=run.get('run_id'), end_frame=int(self.curr_ti), n_frames=int(n_frames),
             duration_s=round(time.perf_counter() - t0, 3) if t0 is not None else None,
             reason=reason))
+        if self.provenance is not None:  # checkpoint (save() writes only when dirty)
+            self.provenance.save()
 
     def _memory_params(self) -> dict:
         lt = self.cfg['long_term']
@@ -599,6 +603,7 @@ class MainController():
             provenance_path = path.join(workspace, 'provenance.json')
             mask_dir = self.res_man.mask_dir
             continuity = log_continuity(events_path, mask_dir)
+            mask_offset = max_mask_minus_log_s(events_path, mask_dir)
             if activation == 'continued':
                 with open(events_path, encoding='utf-8', errors='replace') as fh:
                     provenance = ProvenanceTracker.from_events(fh, path=provenance_path)
@@ -612,7 +617,7 @@ class MainController():
                 width=int(self.w), n_objects=int(self.num_objects),
                 n_masks_existing=count_mask_pngs(mask_dir),
                 n_click_frames_existing=sum(len(f) for f in self.object_clicks.values()),
-                scale_factor=self.scale_factor)
+                scale_factor=self.scale_factor, max_mask_minus_log_s=mask_offset)
         except Exception as e:
             self.bus.stop()
             print(f'event log disabled: {e!r}', file=sys.stderr)
@@ -631,6 +636,7 @@ class MainController():
         for d in descriptors:
             self._emit(ModelActivated(role=d.role, descriptor=d.to_dict(), cause='startup'))
         self._log(lambda: self._mask_first_seen(self.curr_ti, self.curr_mask))
+        self._log(self.provenance.save)  # continued workspace: persist the replayed state now
         self._event_memory_params = self._log_capture(self._memory_params)
         self._log(self._connect_app_signals)
 

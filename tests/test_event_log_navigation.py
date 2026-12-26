@@ -458,3 +458,21 @@ def test_yolo_edit_marker_reset_by_discarded_box():
     assert c.clicks == [] and c._event_yolo_edit_pending is False
     c.on_bbox_complete(0, 0, 4, 4)  # later ordinary box
     assert c.clicks == [('left', 2.0, 2.0, 'bbox_center')]
+
+
+def test_frame_change_saves_provenance(tmp_path):
+    c = _Fake()
+    c.provenance.path = str(tmp_path / 'provenance.json')
+    c.on_next_frame()
+    assert not (tmp_path / 'provenance.json').exists()  # not dirty: nothing written
+    c.provenance._set(6, 2, 'click')
+    c.on_next_frame()
+    assert (tmp_path / 'provenance.json').exists() and c.errors == []
+
+
+def test_frame_change_inactive_saves_nothing(tmp_path):
+    c = _Fake(active=False)
+    c.provenance.path = str(tmp_path / 'provenance.json')
+    c.provenance._set(6, 2, 'click')
+    c.on_next_frame()
+    assert not (tmp_path / 'provenance.json').exists()

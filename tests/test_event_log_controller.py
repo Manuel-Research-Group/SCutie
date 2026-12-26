@@ -207,3 +207,22 @@ def test_mask_first_seen_emits_unknown_only(tmp_path, monkeypatch):
     assert len(seen) == 1
     assert seen[0]['source'] == 'auto' and seen[0]['data'] == {'frame': 4, 'objs': [3]}
     assert ctrl.provenance.state(4, 3)['source'] == 'preexisting'
+
+
+def test_continued_workspace_saves_provenance_at_startup(tmp_path):
+    ws, w = _workspace(tmp_path, with_mask=True)
+    old = {'v': 1, 'seq': 1, 'event': 'mask_first_seen', 'data': {'frame': 0, 'objs': [1]}}
+    (ws / 'events.jsonl').write_text(json.dumps(old) + '\n', encoding='utf-8')
+    ctrl = _FakeController(ws, w)
+    ctrl._init_event_log()
+    saved = json.loads((ws / 'provenance.json').read_text(encoding='utf-8'))
+    assert saved['entries']['0:1']['source'] == 'preexisting'
+    assert _events(ws)[1]['data']['max_mask_minus_log_s'] is not None
+
+
+def test_new_workspace_startup_writes_no_provenance(tmp_path):
+    ws, w = _workspace(tmp_path, with_mask=False)
+    ctrl = _FakeController(ws, w)
+    ctrl._init_event_log()
+    assert not (ws / 'provenance.json').exists()
+    assert _events(ws)[0]['data']['max_mask_minus_log_s'] is None

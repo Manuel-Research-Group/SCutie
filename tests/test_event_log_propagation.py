@@ -351,3 +351,14 @@ class _Cfg(dict):
 
     def __getattr__(self, name):
         return self[name]
+
+
+def test_propagation_end_saves_provenance(tmp_path):
+    import json as _json
+    c = _Fake()
+    c.provenance.path = str(tmp_path / 'provenance.json')
+    c._event_run = {'run_id': '01234567-1', 't0': None}
+    c.provenance._set(6, 1, 'propagated', '01234567-1')
+    c._log(lambda: c._propagation_ended(1, 'video_boundary'))
+    saved = _json.loads((tmp_path / 'provenance.json').read_text(encoding='utf-8'))
+    assert saved['entries']['6:1']['source'] == 'propagated'
