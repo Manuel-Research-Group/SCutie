@@ -80,7 +80,7 @@ class Click(Event):
     area_after_model: Optional[int]  # before the polyline barrier
     area_after_barrier: int
     suppressed_other_px: Optional[int]  # raw model px for obj dropped because another obj owns them
-    via: str  # direct | bbox_center
+    via: str  # direct | bbox_center | yolo (accepted/edited YOLO box, deprecated)
 
 
 @dataclass(kw_only=True)
@@ -129,7 +129,7 @@ class AutoNegativeAnchors(Event):
 
 @dataclass(kw_only=True)
 class BrushStroke(Event):
-    """One brush/eraser stroke, press to release (or to a frame change mid-stroke)."""
+    """One brush/eraser stroke, press to release (or closed early, see ``closed_by``)."""
     NAME: ClassVar[str] = 'brush_stroke'
     obj: int
     frame: int
@@ -145,7 +145,7 @@ class BrushStroke(Event):
     removed: int
     taken_from: dict  # {other_obj: px}
     bbox: Optional[list]  # [x1, y1, x2, y2] of changed pixels
-    closed_by: str  # release | frame_change
+    closed_by: str  # release | frame_change | object_change | session_end
 
 
 @dataclass(kw_only=True)
@@ -203,7 +203,11 @@ class ObjectFrameCleared(Event):
 
 @dataclass(kw_only=True)
 class ObjectRemoved(Event):
-    """Object removed from all frames; also emitted (frames=[]) when a dialog cancels it."""
+    """Object removed from all frames; also emitted (frames=[]) when a dialog cancels it.
+
+    ``failed=True``: the removal raised mid-way; ``frames`` lists only the frames whose mask was
+    already written without the object (no undo backup is recorded in that case).
+    """
     NAME: ClassVar[str] = 'object_removed'
     obj: int
     frames: list
@@ -211,6 +215,7 @@ class ObjectRemoved(Event):
     clicks_snapshot: Optional[dict]  # object_clicks[obj] deleted with it (undo does not restore)
     cancelled_at: Optional[str]  # None | gui_dialog | controller_dialog
     undo_backup_discarded: Optional[int]  # obj of the previous undo backup overwritten
+    failed: bool = False
 
 
 @dataclass(kw_only=True)
@@ -218,7 +223,7 @@ class Undo(Event):
     NAME: ClassVar[str] = 'undo'
     result: str  # restored | nothing_to_undo | failed
     obj: Optional[int]
-    n_frames: int
+    n_frames: int  # frames restored ('failed': restored before the error)
     seconds_since_remove: Optional[float]
 
 
@@ -362,3 +367,64 @@ class MemoryCleared(Event):
 class MemoryParamsChanged(Event):
     NAME: ClassVar[str] = 'memory_params_changed'
     params: dict
+
+
+@dataclass(kw_only=True)
+class FrameChanged(Event):
+    """Frame navigation outside propagation (frames moved by a propagation run are not logged)."""
+    NAME: ClassVar[str] = 'frame_changed'
+    from_frame: int
+    to_frame: int
+    left_dirty: bool  # curr_frame_dirty when leaving from_frame
+    origin: str  # slider | arrow | jump | playback
+
+
+@dataclass(kw_only=True)
+class Playback(Event):
+    NAME: ClassVar[str] = 'playback'
+    state: str  # start | stop
+
+
+@dataclass(kw_only=True)
+class VisChanged(Event):
+    NAME: ClassVar[str] = 'vis_changed'
+    field: str  # vis_mode
+    old: object
+    new: object
+
+
+@dataclass(kw_only=True)
+class SettingsChanged(Event):
+    """Emitted only when old != new, except settings_dialog (old None, new = page opened)."""
+    NAME: ClassVar[str] = 'settings_changed'
+    field: str  # scale_factor | theme | output_fps | output_bitrate | save_visualization_mode
+    #             | save_soft_mask | settings_dialog
+    old: object
+    new: object
+
+
+@dataclass(kw_only=True)
+class Export(Event):
+    NAME: ClassVar[str] = 'export'
+    kind: str  # visualization_video | binary_masks
+    path: str
+    params: dict
+
+
+@dataclass(kw_only=True)
+class Screenshot(Event):
+    NAME: ClassVar[str] = 'screenshot'
+    paths: dict  # {part: path} of the images saved
+    frame: int
+    obj: int
+    failed: list  # parts that could not be saved
+
+
+@dataclass(kw_only=True)
+class DeprecatedFeatureUsed(Event):
+    """YOLO / Co-Tracker ran (discontinued). frame/obj set when one mask is affected."""
+    NAME: ClassVar[str] = 'deprecated_feature_used'
+    feature: str  # yolo | cotracker
+    action: str  # yolo: load | init | accept | edit | auto_add; cotracker: track
+    frame: Optional[int]
+    obj: Optional[int]

@@ -70,7 +70,7 @@ class _Mask:
 class _Fake:
     _METHODS = ('_log', '_log_capture', '_emit', 'apply_brush', 'finish_brush_stroke',
                 'on_slider_update', '_open_brush_stroke', '_close_brush_stroke', 'set_selection_tool',
-                'set_app_mode', 'hit_number_key', 'on_add_object', 'on_object_dial_change')
+                'set_app_mode', 'hit_number_key', 'on_add_object', 'on_object_dial_change', '_frame_changed')
 
     def __getattr__(self, name):
         if name in self._METHODS:
@@ -90,6 +90,7 @@ class _Fake:
         else:
             self.provenance = None
         self._event_stroke = None
+        self._event_frame_origin = self._event_frame_from = None
         self.curr_object, self.curr_ti = 2, 5
         self.curr_mask = _Mask()
         self.brush_size = 10
@@ -185,7 +186,7 @@ def test_stroke_closed_once_on_frame_change(diffs):
     c.apply_brush(1, 1, False)  # right button inverts the eraser
     c.on_slider_update()
     c.finish_brush_stroke()
-    assert _names(c) == ['brush_stroke']
+    assert _names(c) == ['brush_stroke', 'frame_changed']  # exactly one stroke, closed first
     d = c.events[0]['data']
     assert d['closed_by'] == 'frame_change' and d['frame'] == 5
     assert d['tool'] == 'eraser' and d['effective_erase'] is False

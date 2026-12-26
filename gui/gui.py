@@ -23,6 +23,7 @@ from gui.screenshot import native_marker_scale, screenshot_paths
 from gui.settings_dialog import SettingsDialog
 from gui.theme import TOKENS, load_theme, save_theme, stylesheet
 from gui.event_log.brush_size import BrushSizeLog, DEBOUNCE_MS
+from gui.event_log.events import Playback, Screenshot, SettingsChanged
 
 class OverlayCanvas(QLabel):
     def __init__(self, controller):
@@ -944,7 +945,10 @@ class GUI(QWidget):
         save_theme(theme)
 
     def toggle_theme(self):
+        event_old = self.theme
         self.apply_theme('light' if self.theme == 'dark' else 'dark')
+        self.controller._log(lambda: self.controller._setting_changed('theme', event_old,
+                                                                      self.theme))
 
     def refresh_object_list(self):
         """Coalesced: the controller often calls several update_* in a row (e.g. hit_number_key)."""
@@ -964,6 +968,8 @@ class GUI(QWidget):
         if not self.memory_monitor.isVisible():
             self._place_memory_gauges(self._memory_gauges_slot)
         self.settings_dialog.show_page(page)
+        self.controller._log(lambda: self.controller._emit(
+            SettingsChanged(field='settings_dialog', old=None, new=str(page))))
 
     def _place_memory_gauges(self, layout):
         for holder in self._memory_gauges:
@@ -983,6 +989,9 @@ class GUI(QWidget):
                   'inspector': self._render_hidpi(self.object_panel),
                   'window': self._render_hidpi(self)}
         failed = [part for part, image in images.items() if not image.save(str(paths[part]))]
+        self.controller._log(lambda: self.controller._emit(Screenshot(
+            paths={part: str(paths[part]) for part in images if part not in failed},
+            frame=int(ctrl.curr_ti), obj=int(ctrl.curr_object), failed=list(failed))))
         message = (f"Could not save {', '.join(failed)} screenshot(s) to {folder}" if failed else
                    f"Saved {paths['canvas'].stem.removesuffix('_canvas')}_* to {folder}")
         self.text(message)
@@ -1430,6 +1439,7 @@ class GUI(QWidget):
                      
                      # Troca para ferramenta bbox para permitir o "release" do mouse terminar o desenho
                      self.controller.selection_tool = 'bbox' 
+                     self.controller._log(self.controller._yolo_edit_started)
                      self.controller.remove_yolo_candidate(box_idx)
                      return # Encerra aqui
 
@@ -1559,9 +1569,11 @@ class GUI(QWidget):
         if self.timer.isActive():
             self.timer.stop()
             self.play_button.setText('▶')
+            self.controller._log(lambda: self.controller._emit(Playback(state='stop')))
         else:
             self.timer.start(1000 // 30)
             self.play_button.setText('■')
+            self.controller._log(lambda: self.controller._emit(Playback(state='start')))
 
     def open_file(self, prompt):
         options = QFileDialog.Options()

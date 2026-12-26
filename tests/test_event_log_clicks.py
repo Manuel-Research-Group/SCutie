@@ -44,6 +44,7 @@ class _Fake:
             self.bus.subscribe(self.provenance)
         self._event_click_session = None
         self._event_click_via = 'direct'
+        self._event_yolo_edit_pending = False
         self.curr_object, self.curr_ti = 2, 5
         self.curr_mask = _Mask({})
         self.negative_anchors = {}

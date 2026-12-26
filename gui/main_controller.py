@@ -56,7 +56,9 @@ from gui.event_log.events import (Event, SessionStart, SessionEnd, ModelActivate
                                   ExclusionPolygonApplied, MaskImported, LayerImported,
                                   ObjectAttributeChanged, PropagationStarted, ReferenceCommitted,
                                   PropagationFrame, PropagationEnded, PropagationPauseRequested,
-                                  MemoryCleared, MemoryParamsChanged)
+                                  MemoryCleared, MemoryParamsChanged, FrameChanged, VisChanged,
+                                  SettingsChanged, Export, DeprecatedFeatureUsed)
+from gui.event_log.brush_size import BrushSizeLog
 from gui.event_log.stroke import StrokeAccumulator
 from gui.event_log.models import ModelDescriptor, describe_cutie
 from gui.event_log.session import (should_activate, new_session_id, git_info, log_continuity,
@@ -101,7 +103,10 @@ class MainController():
         self._recorder: Optional[JsonlRecorder] = None
         self._model_ids: Dict[str, str] = {}
         self._event_click_session: Optional[dict] = None  # {obj, frame, n_clicks}; log only
-        self._event_click_via = 'direct'  # 'bbox_center' while on_bbox_complete clicks; log only
+        self._event_click_via = 'direct'  # 'bbox_center'/'yolo' while on_bbox_complete clicks; log only
+        self._event_yolo_edit_pending = False  # next bbox completes a YOLO box edit; log only
+        self._event_frame_origin: Optional[str] = None  # set around tl_slider.setValue; log only
+        self._event_frame_from: Optional[int] = None  # playback moves curr_ti first; log only
         self._event_stroke: Optional[StrokeAccumulator] = None  # open brush stroke; log only
         self._event_removed_at: Optional[float] = None  # monotonic time of last removal; log only
         self._event_run: Optional[dict] = None  # current propagation run; log only
@@ -373,6 +378,44 @@ class MainController():
         self._emit(BrushStroke(closed_by=closed_by,
                                **stroke.finish(self.curr_mask, time.monotonic())))
 
+    # ---- navigation, settings, deprecated features (call via _log / _log_capture) ----
+    def _frame_changed(self, target_ti: int) -> None:
+        """Before on_slider_update touches curr_ti; nothing when the frame does not change."""
+        from_frame = self._event_frame_from if self._event_frame_from is not None else self.curr_ti
+        if int(from_frame) == int(target_ti):
+            return
+        self._emit(FrameChanged(from_frame=int(from_frame), to_frame=int(target_ti),
+                                left_dirty=bool(self.curr_frame_dirty),
+                                origin=self._event_frame_origin or 'slider'))
+
+    def _set_frame_via(self, origin: str, value: int, from_frame: Optional[int] = None) -> None:
+        """tl_slider.setValue(value) with the frame_changed origin set around it (log only)."""
+        self._event_frame_origin, self._event_frame_from = origin, from_frame
+        try:
+            self.gui.tl_slider.setValue(value)
+        finally:
+            self._event_frame_origin = self._event_frame_from = None
+
+    def _setting_changed(self, field: str, old, new, cls=SettingsChanged) -> None:
+        if old != new:
+            self._emit(cls(field=field, old=old, new=new))
+
+    def _deprecated(self, feature: str, action: str, frame=None, obj=None,
+                    source: str = 'user') -> None:
+        self._emit(DeprecatedFeatureUsed(
+            feature=feature, action=action, frame=int(frame) if frame is not None else None,
+            obj=int(obj) if obj is not None else None, source=source))
+
+    def _yolo_edit_started(self) -> None:
+        """GUI right-clicked a YOLO box: the next on_bbox_complete is that edit (via='yolo')."""
+        self._event_yolo_edit_pending = True
+        self._deprecated('yolo', 'edit', self.curr_ti, self.curr_object)
+
+    def _flush_brush_size(self) -> None:
+        brush_log = getattr(self.gui, '_event_brush_size', None)
+        if isinstance(brush_log, BrushSizeLog):
+            brush_log.flush()
+
     # ---- clears, removal, undo, polylines, imports, attributes (call via _log / _log_capture) ----
     def _clear_before(self) -> dict:
         frame = int(self.curr_ti)
@@ -394,20 +437,30 @@ class MainController():
         self._emit(ObjectRemoved(obj=int(obj), frames=[], px_by_frame={}, clicks_snapshot=None,
                                  cancelled_at=where, undo_backup_discarded=None))
 
-    def _object_removed(self, obj: int, frames: list, before: Optional[dict]) -> None:
+    def _object_removed(self, obj: int, frames: list, before: Optional[dict],
+                        failed: bool = False) -> None:
+        """``failed``: removal raised; ``frames`` are those already written without obj."""
         if before is None:
             return
         self._event_removed_at = time.monotonic()
-        self._emit(ObjectRemoved(obj=int(obj), frames=[int(f) for f in frames],
-                                 cancelled_at=None, **before))
+        frames = [int(f) for f in frames]
+        if failed:
+            before = dict(before, px_by_frame={f: px for f, px in before['px_by_frame'].items()
+                                               if f in frames})
+        self._emit(ObjectRemoved(obj=int(obj), frames=frames, cancelled_at=None, failed=failed,
+                                 **before))
 
-    def _undo_logged(self, result: str, info: Optional[dict]) -> None:
+    def _undo_logged(self, result: str, info: Optional[dict],
+                     n_restored: Optional[int] = None) -> None:
+        """``n_restored``: frames restored before a failure (result 'failed')."""
         removed_at = self._event_removed_at
         if result == 'restored':
             self._event_removed_at = None
+        if n_restored is None:
+            n_restored = len(info['frames_affected']) if info else 0
         self._emit(Undo(
             result=result, obj=int(info['id']) if info else None,
-            n_frames=len(info['frames_affected']) if info else 0,
+            n_frames=int(n_restored),
             seconds_since_remove=(time.monotonic() - removed_at
                                   if info and removed_at is not None else None)))
 
@@ -622,6 +675,11 @@ class MainController():
         """Window close / aboutToQuit (whichever first): one session_end, then persist."""
         if not self.bus.active:
             return
+        # pending audit state first, each step on its own (a failure must not skip the others)
+        for step in (self._flush_brush_size,
+                     lambda: self._close_brush_stroke('session_end'),
+                     lambda: self._end_click_session('app_closing')):
+            self._log(step)
         self._emit(SessionEnd(reason=reason))
         self.bus.stop()
         for fn in (self.provenance.save, self._recorder.close):
@@ -822,6 +880,7 @@ class MainController():
                     loaded_count += len(detections)
             
             self.gui.text(f"Loaded {loaded_count} detections in {len(self.yolo_data)} frames.")
+            self._log(lambda: self._deprecated('yolo', 'load'))
             self.show_current_frame() # Repaint
             
         except Exception as e:
@@ -1053,6 +1112,9 @@ class MainController():
 
         # 7. Atualizar o Sistema (Cutie e UI)
         if added_count > 0:
+            # audit: ids current_max_id+1 .. next_obj_id-1 are exactly the objects painted above
+            self._log(lambda: [self._deprecated('yolo', 'init', self.curr_ti, o)
+                               for o in range(current_max_id + 1, next_obj_id)])
             self.curr_mask = final_mask
             
             # Recria o tensor de probabilidades (One-Hot) com o novo tamanho e dados
@@ -1069,6 +1131,7 @@ class MainController():
             # Muda o foco para o último objeto criado para facilitar edição
             self.hit_number_key(next_obj_id - 1, origin='auto')
         else:
+            self._log(lambda: self._deprecated('yolo', 'init', self.curr_ti))
             self.gui.text("Process finished, but no new object was added (overlap or API failure).")
 
     def on_toggle_yolo(self, checked):
@@ -1113,6 +1176,7 @@ class MainController():
         # 1. Cria novo objeto e configura label
         self.on_add_object(origin='auto')
         curr_id = self.curr_object
+        self._log(lambda: self._deprecated('yolo', 'accept', self.curr_ti, curr_id))
         self.object_labels[curr_id] = class_name
         self.gui.update_object_label(class_name)
         self.save_labels()
@@ -1149,7 +1213,11 @@ class MainController():
                 self.gui.text("Error getting mask from SAM 2.")
                 
         else:
-            self.on_bbox_complete(x1, y1, x2, y2)
+            self._event_yolo_edit_pending = True  # log only: the bbox click goes as via='yolo'
+            try:
+                self.on_bbox_complete(x1, y1, x2, y2)
+            finally:
+                self._event_yolo_edit_pending = False
         
         self.remove_yolo_candidate(idx)
         
@@ -1199,7 +1267,8 @@ class MainController():
 
         # Envia como um clique esquerdo (positivo)
         # Reutiliza a lógica existente de clique
-        self._event_click_via = 'bbox_center'
+        self._event_click_via = 'yolo' if self._event_yolo_edit_pending else 'bbox_center'
+        self._event_yolo_edit_pending = False
         try:
             self.click_fn('left', center_x, center_y)
         finally:
@@ -1286,7 +1355,9 @@ class MainController():
     def on_configure_scale(self):
         value = self.gui.open_scale_dialog(self.scale_factor)
         if value is not None:
+            event_old = self.scale_factor
             self.save_workspace_config(value)
+            self._log(lambda: self._setting_changed('scale_factor', event_old, self.scale_factor))
             self.gui.text(f"Scale configured: {value} mm")
 
     def on_size_changed(self):
@@ -1479,6 +1550,8 @@ class MainController():
             return
 
         old_object = self.curr_object
+        if self._event_stroke is not None:  # audit: a stroke open across the switch ends here
+            self._log(lambda: self._close_brush_stroke('object_change'))
         self._log(lambda: self._emit(ObjectSelected(
             old=int(old_object), new=number, origin=origin,
             source='auto' if origin == 'auto' else 'user')))
@@ -1749,7 +1822,9 @@ class MainController():
         self.gui.frame_name.setText(self.res_man.names[self.curr_ti] + '.jpg')
 
     def set_vis_mode(self):
+        event_old = getattr(self, 'vis_mode', None)  # log only
         self.vis_mode = self.gui.combo.currentText()
+        self._log(lambda: self._setting_changed('vis_mode', event_old, self.vis_mode, VisChanged))
         self.show_current_frame()
 
     def save_current_mask(self):
@@ -1764,6 +1839,7 @@ class MainController():
         target_ti = self.gui.tl_slider.value()
 
         if not self.propagating:
+            self._log(lambda: self._frame_changed(target_ti))
             # --- MODO EDIÇÃO / PLAYBACK ---
             
             # A. SALVAR O PASSADO: 
@@ -1798,7 +1874,7 @@ class MainController():
             target_frame = int(target_frame_str)
 
             if 0 <= target_frame < self.length:
-                self.gui.tl_slider.setValue(target_frame)
+                self._set_frame_via('jump', target_frame)
             else:
                 self.gui.text(f"Invalid frame: {target_frame}. Must be between 0 and {self.length - 1}.")
                 self.gui.lcd.blockSignals(True)
@@ -2115,6 +2191,8 @@ class MainController():
                                 self.curr_mask = torch_prob_to_numpy_mask(self.curr_prob)
                                 self.object_labels[next_obj_id] = class_name
                                 self.save_labels()
+                                self._log(lambda: self._deprecated(
+                                    'yolo', 'auto_add', self.curr_ti, next_obj_id, source='auto'))
                                 
                                 print(f"DEBUG: Objeto {next_obj_id} adicionado com sucesso")
                                 print(f"DEBUG: num_objects atualizado para {self.num_objects}")
@@ -2408,6 +2486,8 @@ class MainController():
         """
         if not self.negative_anchors:
             return
+        if any(self.negative_anchors.values()):
+            self._log(lambda: self._deprecated('cotracker', 'track', source='auto'))
 
         self.gui.text("Calculating containment point tracking per object...")
         self.gui.process_events()
@@ -2509,10 +2589,11 @@ class MainController():
             self.update_gpu_gauges()
 
     def on_play_video_timer(self):
+        event_from = self.curr_ti  # log only: curr_ti moves before the slider does
         self.curr_ti += 1
         if self.curr_ti > self.T - 1:
             self.curr_ti = 0
-        self.gui.tl_slider.setValue(self.curr_ti)
+        self._set_frame_via('playback', self.curr_ti, event_from)
 
     def on_export_visualization(self):
         # NOTE: Save visualization at the end of propagation
@@ -2528,6 +2609,10 @@ class MainController():
                                     fps=self.output_fps,
                                     bitrate=self.output_bitrate,
                                     progress_callback=self.gui.progressbar_update)
+            self._log(lambda: self._emit(Export(
+                kind='visualization_video', path=str(output_path),
+                params={'vis_mode': str(self.vis_mode), 'fps': self.output_fps,
+                        'bitrate': self.output_bitrate})))
             self.gui.text(f'Visualization exported to {output_path}')
             self.gui.progressbar_update(0)
         else:
@@ -2545,6 +2630,9 @@ class MainController():
                                    save_folder,
                                    self.vis_target_objects,
                                    progress_callback=self.gui.progressbar_update)
+            self._log(lambda: self._emit(Export(
+                kind='binary_masks', path=str(save_folder),
+                params={'target_objects': [int(o) for o in self.vis_target_objects]})))
             self.gui.text(f'Binary masks exported to {save_folder}')
             self.gui.progressbar_update(0)
         else:
@@ -2555,10 +2643,14 @@ class MainController():
         self.hit_number_key(object_id, origin='dial')
 
     def on_fps_dial_change(self):
+        event_old = getattr(self, 'output_fps', None)  # log only
         self.output_fps = self.gui.fps_dial.value()
+        self._log(lambda: self._setting_changed('output_fps', event_old, self.output_fps))
 
     def on_bitrate_dial_change(self):
+        event_old = getattr(self, 'output_bitrate', None)  # log only
         self.output_bitrate = self.gui.bitrate_dial.value()
+        self._log(lambda: self._setting_changed('output_bitrate', event_old, self.output_bitrate))
 
     def on_add_object(self, *, origin: str = 'user'):
         # origin ('user' | 'auto' for YOLO flows) is only read by the event log; keyword-only so
@@ -2663,6 +2755,8 @@ class MainController():
             self.gui.text(f"Removal of object {object_id} cancelled.")
             return
         event_before = self._log_capture(lambda: self._removal_before(object_id))
+        event_saved = []  # log only: frames already written without the object
+        event_logged = False
 
         self.gui.text(f"Removing object {object_id} from all frames. Please wait...")
         self.gui.process_events()
@@ -2711,6 +2805,8 @@ class MainController():
                         # Altera o atual (remove o objeto)
                         mask[mask == object_id] = 0
                         self.res_man.save_mask(ti, mask)
+                        if event_before is not None:
+                            event_saved.append(ti)
                 
                 if ti % 20 == 0:
                     self.gui.progressbar_update((ti + 1) / self.length)
@@ -2746,6 +2842,7 @@ class MainController():
                 del self.object_clicks[object_id]
                 self.save_clicks()
             self._log(lambda: self._object_removed(object_id, frames_affected, event_before))
+            event_logged = True
 
             self.gui.progressbar_update(0)
             self.gui.text(f"Object {object_id} removed. Press Ctrl+Z to Undo.")
@@ -2755,6 +2852,9 @@ class MainController():
         except Exception as e:
             self.gui.text(f"Error removing object: {e}")
             log.error(f"Failed to remove object {object_id}: {e}")
+            if not event_logged:
+                self._log(lambda: self._object_removed(object_id, event_saved, event_before,
+                                                       failed=True))
             self.gui.progressbar_update(0)
     
     def on_clear_polyline(self, obj_id: int | None = None) -> None:
@@ -2787,6 +2887,7 @@ class MainController():
 
         self.gui.text(f"Undoing deletion of Object {obj_id}...")
         self.gui.process_events()
+        event_restored = 0  # log only: frames restored before a failure
 
         try:
             # 1. Restaurar Soft Masks
@@ -2810,6 +2911,7 @@ class MainController():
                     shutil.copy2(backup_mask_path, target_mask_path)
                     # Invalidar cache do ResourceManager para recarregar do disco
                     self.res_man.invalidate(ti)
+                    event_restored += 1
 
             # 3. Restaurar Label
             if info['label']:
@@ -2849,7 +2951,7 @@ class MainController():
             self.gui.text(f"Error performing undo: {e}")
             log.error(f"Undo failed: {e}")
             if self.last_deleted_info is not None:  # not restored yet (else 'restored' logged)
-                self._log(lambda: self._undo_logged('failed', info))
+                self._log(lambda: self._undo_logged('failed', info, event_restored))
 
     def complete_interaction(self):
         if self.interaction is not None:
@@ -2857,11 +2959,11 @@ class MainController():
 
     def on_prev_frame(self, step=1):
         new_ti = max(0, self.curr_ti - step)
-        self.gui.tl_slider.setValue(new_ti)
+        self._set_frame_via('arrow', new_ti)
 
     def on_next_frame(self, step=1):
         new_ti = min(self.curr_ti + step, self.length - 1)
-        self.gui.tl_slider.setValue(new_ti)
+        self._set_frame_via('arrow', new_ti)
 
     def update_gpu_gauges(self):
         if 'cuda' in self.device:
@@ -3039,10 +3141,15 @@ class MainController():
             self.gui.text(f'{file_name} not found.')
 
     def on_set_save_visualization_mode(self):
+        event_old = getattr(self, 'save_visualization_mode', None)  # log only
         self.save_visualization_mode = self.gui.save_visualization_combo.currentText()
+        self._log(lambda: self._setting_changed('save_visualization_mode', event_old,
+                                                self.save_visualization_mode))
 
     def on_save_soft_mask_toggle(self):
+        event_old = getattr(self, 'save_soft_mask', None)  # log only
         self.save_soft_mask = self.gui.save_soft_mask_checkbox.isChecked()
+        self._log(lambda: self._setting_changed('save_soft_mask', event_old, self.save_soft_mask))
 
     def on_mouse_motion_xy(self, x, y):
         self.last_ex = x

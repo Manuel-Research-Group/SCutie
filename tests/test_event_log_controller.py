@@ -23,7 +23,8 @@ class _FakeController:
 
     _METHODS = ('_init_event_log', 'on_app_closing', '_log', '_log_capture', '_emit',
                 '_refresh_model', '_env_info', '_on_app_state_changed', '_connect_app_signals',
-                '_memory_params')
+                '_memory_params', '_flush_brush_size', '_close_brush_stroke',
+                '_end_click_session')
 
     def __getattr__(self, name):
         if name in self._METHODS:
@@ -51,6 +52,8 @@ class _FakeController:
         self.provenance = None
         self._recorder = None
         self._model_ids = {}
+        self._event_stroke = None
+        self._event_click_session = None
 
     def _mask_first_seen(self, frame, mask):
         self.first_seen_calls.append(frame)

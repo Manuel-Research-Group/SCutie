@@ -39,7 +39,7 @@ def test_object_removed_and_undo_data():
     assert e.NAME == 'object_removed' and e.source == 'user'
     assert e.data() == {'obj': 4, 'frames': [1, 2], 'px_by_frame': {1: 7, 2: 9},
                         'clicks_snapshot': {1: {'pos': [[1, 2]], 'neg': [], 'dims': None}},
-                        'cancelled_at': None, 'undo_backup_discarded': 3}
+                        'cancelled_at': None, 'undo_backup_discarded': 3, 'failed': False}
     e = Undo(result='restored', obj=4, n_frames=2, seconds_since_remove=1.5)
     assert e.NAME == 'undo'
     assert e.data() == {'result': 'restored', 'obj': 4, 'n_frames': 2,
@@ -172,10 +172,11 @@ def test_object_removed_and_cancelled(monkeypatch):
     c._log(lambda: c._object_removed(3, [1], before))
     assert _data(c) == [
         ('object_removed', {'obj': 3, 'frames': [], 'px_by_frame': {}, 'clicks_snapshot': None,
-                            'cancelled_at': 'gui_dialog', 'undo_backup_discarded': None}),
+                            'cancelled_at': 'gui_dialog', 'undo_backup_discarded': None,
+                            'failed': False}),
         ('object_removed', {'obj': 3, 'frames': [1], 'px_by_frame': {1: 7},
                             'clicks_snapshot': None, 'cancelled_at': None,
-                            'undo_backup_discarded': None})]
+                            'undo_backup_discarded': None, 'failed': False})]
     assert c._event_removed_at == 42.0
 
 
