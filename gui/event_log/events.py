@@ -206,7 +206,8 @@ class ObjectRemoved(Event):
     """Object removed from all frames; also emitted (frames=[]) when a dialog cancels it.
 
     ``failed=True``: the removal raised mid-way; ``frames`` lists only the frames whose mask was
-    already written without the object (no undo backup is recorded in that case).
+    already written without the object. An undo backup exists only if the failure came after
+    ``last_deleted_info`` was assigned (i.e. after the mask loop).
     """
     NAME: ClassVar[str] = 'object_removed'
     obj: int

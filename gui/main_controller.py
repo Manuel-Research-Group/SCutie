@@ -1255,6 +1255,8 @@ class MainController():
         self._log(lambda: self._emit(BboxDrawn(
             x1=float(x1), y1=float(y1), x2=float(x2), y2=float(y2),
             discarded=bool(abs(x2 - x1) < 2 or abs(y2 - y1) < 2))))
+        event_yolo = self._event_yolo_edit_pending  # log only; reset even if the box is discarded
+        self._event_yolo_edit_pending = False
         # Evita caixas muito pequenas (cliques acidentais arrastados)
         if abs(x2 - x1) < 2 or abs(y2 - y1) < 2:
             return
@@ -1267,8 +1269,7 @@ class MainController():
 
         # Envia como um clique esquerdo (positivo)
         # Reutiliza a lógica existente de clique
-        self._event_click_via = 'yolo' if self._event_yolo_edit_pending else 'bbox_center'
-        self._event_yolo_edit_pending = False
+        self._event_click_via = 'yolo' if event_yolo else 'bbox_center'
         try:
             self.click_fn('left', center_x, center_y)
         finally:
@@ -2486,8 +2487,8 @@ class MainController():
         """
         if not self.negative_anchors:
             return
-        if any(self.negative_anchors.values()):
-            self._log(lambda: self._deprecated('cotracker', 'track', source='auto'))
+        self._log(lambda: any(self.negative_anchors.values())
+                  and self._deprecated('cotracker', 'track', source='auto'))
 
         self.gui.text("Calculating containment point tracking per object...")
         self.gui.process_events()

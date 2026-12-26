@@ -449,3 +449,12 @@ def test_yolo_accept_inactive_behaves_the_same():
     c.accept_yolo_candidate(0)
     assert c.events == [] and c.clicks == [('left', 5.0, 10.0, 'yolo')]
     assert c.object_labels == {3: 'valve'} and c.candidates == []
+
+
+def test_yolo_edit_marker_reset_by_discarded_box():
+    c = _YoloFake()
+    c._log(c._yolo_edit_started)
+    c.on_bbox_complete(0, 0, 1, 1)  # tiny drag: discarded, no click
+    assert c.clicks == [] and c._event_yolo_edit_pending is False
+    c.on_bbox_complete(0, 0, 4, 4)  # later ordinary box
+    assert c.clicks == [('left', 2.0, 2.0, 'bbox_center')]
