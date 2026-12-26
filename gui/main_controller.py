@@ -36,6 +36,7 @@ from cotracker.predictor import CoTrackerPredictor
 
 import shutil
 import sys
+import copy
 import platform
 import time
 from PySide6.QtWidgets import QMessageBox
@@ -49,7 +50,11 @@ from gui.event_log.bus import EventBus
 from gui.event_log.events import (Event, SessionStart, SessionEnd, ModelActivated, AppFocus,
                                   MaskFirstSeen, Click, ClickSessionStart, ClickSessionEnd,
                                   ClickIgnored, BboxDrawn, AutoNegativeAnchors, BrushStroke,
-                                  ToolChanged, ModeChanged, ObjectSelected, ObjectAdded)
+                                  ToolChanged, ModeChanged, ObjectSelected, ObjectAdded,
+                                  FrameCleared, ObjectFrameCleared, ObjectRemoved, Undo,
+                                  PolylineVertexAdded, PolylineCleared, PolylineApplied,
+                                  ExclusionPolygonApplied, MaskImported, LayerImported,
+                                  ObjectAttributeChanged)
 from gui.event_log.stroke import StrokeAccumulator
 from gui.event_log.models import ModelDescriptor, describe_cutie
 from gui.event_log.session import (should_activate, new_session_id, git_info, log_continuity,
@@ -74,6 +79,7 @@ class MainController():
         self._event_click_session: Optional[dict] = None  # {obj, frame, n_clicks}; log only
         self._event_click_via = 'direct'  # 'bbox_center' while on_bbox_complete clicks; log only
         self._event_stroke: Optional[StrokeAccumulator] = None  # open brush stroke; log only
+        self._event_removed_at: Optional[float] = None  # monotonic time of last removal; log only
 
         # setting up the workspace
         if cfg["workspace"] is None:
@@ -338,6 +344,66 @@ class MainController():
         self._emit(BrushStroke(closed_by=closed_by,
                                **stroke.finish(self.curr_mask, time.monotonic())))
 
+    # ---- clears, removal, undo, polylines, imports, attributes (call via _log / _log_capture) ----
+    def _clear_before(self) -> dict:
+        frame = int(self.curr_ti)
+        clicks = {}
+        for obj, frames in self.object_clicks.items():
+            entry = frames.get(frame)
+            if entry is not None:
+                clicks[int(obj)] = {'pos': len(entry.get('pos') or []),
+                                    'neg': len(entry.get('neg') or [])}
+        return {'frame': frame, 'px_by_obj': measure.areas(self.curr_mask),
+                'clicks_by_obj': clicks}
+
+    def _removal_before(self, obj: int) -> dict:
+        prev = self.last_deleted_info
+        return {'px_by_frame': {}, 'clicks_snapshot': copy.deepcopy(self.object_clicks.get(obj)),
+                'undo_backup_discarded': int(prev['id']) if prev is not None else None}
+
+    def _object_removal_cancelled(self, obj: int, where: str) -> None:
+        self._emit(ObjectRemoved(obj=int(obj), frames=[], px_by_frame={}, clicks_snapshot=None,
+                                 cancelled_at=where, undo_backup_discarded=None))
+
+    def _object_removed(self, obj: int, frames: list, before: Optional[dict]) -> None:
+        if before is None:
+            return
+        self._event_removed_at = time.monotonic()
+        self._emit(ObjectRemoved(obj=int(obj), frames=[int(f) for f in frames],
+                                 cancelled_at=None, **before))
+
+    def _undo_logged(self, result: str, info: Optional[dict]) -> None:
+        removed_at = self._event_removed_at
+        if result == 'restored':
+            self._event_removed_at = None
+        self._emit(Undo(
+            result=result, obj=int(info['id']) if info else None,
+            n_frames=len(info['frames_affected']) if info else 0,
+            seconds_since_remove=(time.monotonic() - removed_at
+                                  if info and removed_at is not None else None)))
+
+    def _emit_mask_edit(self, cls, obj: int, before, **fields) -> None:
+        if before is None:
+            return
+        self._emit(cls(obj=int(obj), frame=int(self.curr_ti), **fields,
+                       **measure.edit_diff(before, self.curr_mask, int(obj))))
+
+    def _layer_imported(self, file_name, prev: Optional[list]) -> None:
+        if prev is not None and self.overlay_layer is not prev[0]:
+            self._emit(LayerImported(file=str(file_name)))
+
+    def _attribute_before(self, attrs: dict) -> tuple:
+        return (attrs.get(self.curr_object),)
+
+    def _attribute_changed(self, field: str, attrs: dict, before: Optional[tuple]) -> None:
+        """Stored value before/after the handler (None = not set); emit only on change."""
+        if before is None:
+            return
+        old, new = before[0], attrs.get(self.curr_object)
+        if old != new:
+            self._emit(ObjectAttributeChanged(obj=int(self.curr_object), field=field,
+                                              old=old, new=new))
+
     def _init_event_log(self) -> None:
         """Activate the event log if allowed; otherwise leave the workspace untouched."""
         try:
@@ -552,8 +618,11 @@ class MainController():
         pts = [(int(x), int(y)) for (t, x, y) in anchors if t == self.curr_ti]
 
         if len(pts) < 3:
+            self._log(lambda: self._emit(ExclusionPolygonApplied(
+                obj=int(obj_id), frame=int(self.curr_ti), n_vertices=len(pts), ok=False)))
             self.gui.text("Exclusion polygon requires at least 3 vertices.")
             return
+        event_before = self._log_capture(lambda: self.curr_mask.copy())
 
         # Rasteriza o polígono preenchido — cv2.fillPoly fecha automaticamente
         exclusion_mask = np.zeros((self.h, self.w), dtype=np.uint8)
@@ -569,6 +638,8 @@ class MainController():
         ).to(self.device, non_blocking=True)
 
         self.save_current_mask()
+        self._log(lambda: self._emit_mask_edit(ExclusionPolygonApplied, obj_id, event_before,
+                                               n_vertices=len(pts), ok=True))
         self.show_current_frame()
         self.gui.text(
             f"Exclusion polygon applied: Obj {obj_id}, "
@@ -581,6 +652,7 @@ class MainController():
         do frame atual. Útil após desenhar a cerca sobre uma máscara
         já existente, sem precisar fazer um novo clique.
         """
+        event_before = self._log_capture(lambda: self.curr_mask.copy())
         self.convert_current_image_mask_torch()
 
         self.curr_prob = self._apply_polyline_barrier(
@@ -593,6 +665,7 @@ class MainController():
         # Atualiza máscara numpy, salva e redesenha
         self.curr_mask = torch_prob_to_numpy_mask(self.curr_prob)
         self.save_current_mask()
+        self._log(lambda: self._emit_mask_edit(PolylineApplied, self.curr_object, event_before))
         self.show_current_frame()
         self.curr_frame_dirty = False
         self.gui.text(
@@ -1092,6 +1165,7 @@ class MainController():
             self.gui.text(f"Scale configured: {value} mm")
 
     def on_size_changed(self):
+        event_before = self._log_capture(lambda: self._attribute_before(self.object_sizes))
         new_size = self.gui.object_size_edit.text().strip()
         
         if new_size.isdigit():
@@ -1105,6 +1179,7 @@ class MainController():
         else:
             self.object_sizes[self.curr_object] = new_size
             self.gui.text(f"Set size for object {self.curr_object} to: {new_size}")
+        self._log(lambda: self._attribute_changed('size', self.object_sizes, event_before))
             
         self.save_sizes()
 
@@ -1145,6 +1220,7 @@ class MainController():
             self.gui.text(f"Error saving models: {e}")
 
     def on_model_changed(self):
+        event_before = self._log_capture(lambda: self._attribute_before(self.object_models))
         text = self.gui.object_model_edit.text().strip()
         
         if not text:
@@ -1154,6 +1230,7 @@ class MainController():
         else:
             self.object_models[self.curr_object] = text
             self.gui.text(f"Set model for object {self.curr_object} to: {text}")
+        self._log(lambda: self._attribute_changed('model', self.object_models, event_before))
             
         self.save_models()
 
@@ -1175,7 +1252,10 @@ class MainController():
 
     def on_reference_changed(self, state):
         is_ref = (state == 2) # Qt.CheckState.Checked
+        event_before = self._log_capture(lambda: self._attribute_before(self.object_references))
         self.object_references[self.curr_object] = is_ref
+        self._log(lambda: self._attribute_changed('reference', self.object_references,
+                                                  event_before))
         self.save_references()
         status = "Reference" if is_ref else "Not a reference"
         self.gui.text(f"Object {self.curr_object}: {status}")
@@ -1204,7 +1284,10 @@ class MainController():
     def on_inverted_changed(self, state):
         # 2 representa o estado "Checked" no PySide6/PyQt
         is_inverted = (state == 2)
+        event_before = self._log_capture(lambda: self._attribute_before(self.object_inverted))
         self.object_inverted[self.curr_object] = is_inverted
+        self._log(lambda: self._attribute_changed('inverted', self.object_inverted,
+                                                  event_before))
         self.save_inverted()
         
         status = "Inverted" if is_inverted else "Normal"
@@ -1327,6 +1410,8 @@ class MainController():
                 self.negative_anchors[self.curr_object] = []
             self.negative_anchors[self.curr_object].append((self.curr_ti, x, y))
             n = len(self.negative_anchors[self.curr_object])
+            self._log(lambda: self._emit(PolylineVertexAdded(
+                obj=int(self.curr_object), frame=int(self.curr_ti), x=float(x), y=float(y), n=n)))
             self.gui.text(
                 f"Vertex {n} of the fence for Obj {self.curr_object} "
                 f"at ({int(x)}, {int(y)}) frame {self.curr_ti}."
@@ -2356,6 +2441,7 @@ class MainController():
         self.hit_number_key(self.num_objects, origin='auto') # Switch to it
 
     def on_label_changed(self):
+        event_before = self._log_capture(lambda: self._attribute_before(self.object_labels))
         new_label = self.gui.object_label_edit.text()
         if not new_label.strip():
             if self.curr_object in self.object_labels:
@@ -2364,6 +2450,7 @@ class MainController():
         else:
             self.object_labels[self.curr_object] = new_label
             self.gui.text(f"Set label for object {self.curr_object} to: {new_label}")
+        self._log(lambda: self._attribute_changed('label', self.object_labels, event_before))
         self.save_labels()
 
     def update_interacted_mask(self):
@@ -2382,20 +2469,28 @@ class MainController():
             self.click_ctrl.unanchor()
 
     def on_reset_mask(self):
+        event_before = self._log_capture(self._clear_before)
         self.curr_mask.fill(0)
         if self.curr_prob is not None:
             self.curr_prob.fill_(0)
         self.curr_frame_dirty = True
         self.save_current_mask()
+        if event_before is not None:
+            self._log(lambda: self._emit(FrameCleared(**event_before)))
         self.reset_this_interaction(cause='reset_mask')
         self.show_current_frame()
 
     def on_reset_object(self):
+        event_before = self._log_capture(self._click_before)  # obj, frame, area_before
         self.curr_mask[self.curr_mask == self.curr_object] = 0
         if self.curr_prob is not None:
             self.curr_prob[self.curr_object] = 0
         self.curr_frame_dirty = True
         self.save_current_mask()
+        if event_before is not None:
+            self._log(lambda: self._emit(ObjectFrameCleared(
+                obj=event_before['obj'], frame=event_before['frame'],
+                px_removed=event_before['area_before'])))
         self.reset_this_interaction(cause='reset_object')
         self.show_current_frame()
 
@@ -2415,8 +2510,10 @@ class MainController():
                                      QMessageBox.StandardButton.No)
 
         if reply != QMessageBox.StandardButton.Yes:
+            self._log(lambda: self._object_removal_cancelled(object_id, 'controller_dialog'))
             self.gui.text(f"Removal of object {object_id} cancelled.")
             return
+        event_before = self._log_capture(lambda: self._removal_before(object_id))
 
         self.gui.text(f"Removing object {object_id} from all frames. Please wait...")
         self.gui.process_events()
@@ -2458,6 +2555,9 @@ class MainController():
                         original_mask_path = path.join(self.res_man.mask_dir, mask_name + '.png')
                         backup_mask_path = path.join(current_backup_dir, 'masks', mask_name + '.png')
                         shutil.copy2(original_mask_path, backup_mask_path)
+                        if event_before is not None:
+                            event_before['px_by_frame'][ti] = self._log_capture(
+                                lambda: int(np.count_nonzero(mask == object_id)))
 
                         # Altera o atual (remove o objeto)
                         mask[mask == object_id] = 0
@@ -2496,6 +2596,7 @@ class MainController():
             if object_id in self.object_clicks:
                 del self.object_clicks[object_id]
                 self.save_clicks()
+            self._log(lambda: self._object_removed(object_id, frames_affected, event_before))
 
             self.gui.progressbar_update(0)
             self.gui.text(f"Object {object_id} removed. Press Ctrl+Z to Undo.")
@@ -2519,12 +2620,15 @@ class MainController():
         self.tracked_visibility.pop(target, None)
 
         n = len(cleared_anchors)
+        self._log(lambda: self._emit(PolylineCleared(
+            obj=int(target), n_vertices=n, frames=sorted({int(t) for (t, _, _) in cleared_anchors}))))
         self.gui.text(f"Polyline of Obj {target} cleared ({n} vertex(es) removed).")
         self.gui.main_canvas.update()
         self.save_polylines()
 
     def on_undo_delete(self):
         if self.last_deleted_info is None:
+            self._log(lambda: self._undo_logged('nothing_to_undo', None))
             self.gui.text("Nothing to undo.")
             return
 
@@ -2586,6 +2690,7 @@ class MainController():
 
             self.gui.text(f"Object {obj_id} restored successfully.")
             self.last_deleted_info = None # Limpa o stack de undo (só 1 nível)
+            self._log(lambda: self._undo_logged('restored', info))
             
             # Atualiza frame atual
             self.load_current_image_mask()
@@ -2594,6 +2699,8 @@ class MainController():
         except Exception as e:
             self.gui.text(f"Error performing undo: {e}")
             log.error(f"Undo failed: {e}")
+            if self.last_deleted_info is not None:  # not restored yet (else 'restored' logged)
+                self._log(lambda: self._undo_logged('failed', info))
 
     def complete_interaction(self):
         if self.interaction is not None:
@@ -2728,6 +2835,9 @@ class MainController():
             self.curr_mask = mask
             self.show_current_frame()
             self.save_current_mask()
+            self._log(lambda: self._emit(MaskImported(
+                file=str(file_name), frames=[int(self.curr_ti)],
+                objs=sorted(measure.areas(mask)))))
 
         ''' 
         # --- INÍCIO DA CORREÇÃO ---
@@ -2758,7 +2868,9 @@ class MainController():
         if len(file_name) == 0:
             return
 
+        event_before = self._log_capture(lambda: [self.overlay_layer])
         self._try_load_layer(file_name)
+        self._log(lambda: self._layer_imported(file_name, event_before))
 
     def _try_load_layer(self, file_name):
         try:

@@ -99,6 +99,8 @@ class ProvenanceTracker:
         self._edit(d['frame'], d['obj'], 'polyline')
 
     def _on_exclusion_polygon_applied(self, d):
+        if d.get('ok') is False:
+            return  # rejected (< 3 vertices): mask untouched
         self._edit(d['frame'], d['obj'], 'exclusion_polygon')
 
     def _on_frame_cleared(self, d):

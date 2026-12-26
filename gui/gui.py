@@ -1029,6 +1029,9 @@ class GUI(QWidget):
             QMessageBox.StandardButton.Cancel)
         if answer == QMessageBox.StandardButton.Yes:
             self.controller.on_remove_object_all_frames()
+        else:
+            self.controller._log(lambda: self.controller._object_removal_cancelled(
+                self.controller.curr_object, 'gui_dialog'))
 
     def _mark_clicks_reset(self, objects, frame):
         clicks = self.controller.object_clicks

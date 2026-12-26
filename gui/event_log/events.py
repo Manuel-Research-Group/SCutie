@@ -182,3 +182,111 @@ class ObjectSelected(Event):
 class ObjectAdded(Event):
     NAME: ClassVar[str] = 'object_added'
     obj: int
+
+
+@dataclass(kw_only=True)
+class FrameCleared(Event):
+    """Clear frame: every object's pixels in one frame (clicks.json is not touched)."""
+    NAME: ClassVar[str] = 'frame_cleared'
+    frame: int
+    px_by_obj: dict  # {obj: px} before the clear
+    clicks_by_obj: dict  # {obj: {'pos': n, 'neg': n}} recorded for this frame
+
+
+@dataclass(kw_only=True)
+class ObjectFrameCleared(Event):
+    NAME: ClassVar[str] = 'object_frame_cleared'
+    obj: int
+    frame: int
+    px_removed: int
+
+
+@dataclass(kw_only=True)
+class ObjectRemoved(Event):
+    """Object removed from all frames; also emitted (frames=[]) when a dialog cancels it."""
+    NAME: ClassVar[str] = 'object_removed'
+    obj: int
+    frames: list
+    px_by_frame: dict  # {frame: px} before removal
+    clicks_snapshot: Optional[dict]  # object_clicks[obj] deleted with it (undo does not restore)
+    cancelled_at: Optional[str]  # None | gui_dialog | controller_dialog
+    undo_backup_discarded: Optional[int]  # obj of the previous undo backup overwritten
+
+
+@dataclass(kw_only=True)
+class Undo(Event):
+    NAME: ClassVar[str] = 'undo'
+    result: str  # restored | nothing_to_undo | failed
+    obj: Optional[int]
+    n_frames: int
+    seconds_since_remove: Optional[float]
+
+
+@dataclass(kw_only=True)
+class PolylineVertexAdded(Event):
+    NAME: ClassVar[str] = 'polyline_vertex_added'
+    obj: int
+    frame: int
+    x: float
+    y: float
+    n: int  # vertices of obj's polyline after the add (all frames)
+
+
+@dataclass(kw_only=True)
+class PolylineCleared(Event):
+    NAME: ClassVar[str] = 'polyline_cleared'
+    obj: int
+    n_vertices: int
+    frames: list
+
+
+@dataclass(kw_only=True)
+class _MaskEdit(Event):
+    """``measure.edit_diff`` fields (None when no edit was applied)."""
+    area_before: Optional[int] = None
+    area_after: Optional[int] = None
+    added_from_bg: Optional[int] = None
+    removed: Optional[int] = None
+    taken_from: Optional[dict] = None
+    lost_to: Optional[dict] = None
+    bbox: Optional[list] = None
+
+
+@dataclass(kw_only=True)
+class PolylineApplied(_MaskEdit):
+    NAME: ClassVar[str] = 'polyline_applied'
+    obj: int
+    frame: int
+
+
+@dataclass(kw_only=True)
+class ExclusionPolygonApplied(_MaskEdit):
+    NAME: ClassVar[str] = 'exclusion_polygon_applied'
+    obj: int
+    frame: int
+    n_vertices: int
+    ok: bool  # False: rejected (< 3 vertices), mask untouched
+
+
+@dataclass(kw_only=True)
+class MaskImported(Event):
+    NAME: ClassVar[str] = 'mask_imported'
+    file: str
+    frames: list
+    objs: list
+
+
+@dataclass(kw_only=True)
+class LayerImported(Event):
+    NAME: ClassVar[str] = 'layer_imported'
+    file: str
+
+
+@dataclass(kw_only=True)
+class ObjectAttributeChanged(Event):
+    """Stored value before/after (None = not set); emitted only when they differ."""
+    NAME: ClassVar[str] = 'object_attribute_changed'
+    obj: int
+    field: str  # label | model | size | reference | inverted
+    old: object
+    new: object
