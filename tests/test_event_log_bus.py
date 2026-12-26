@@ -80,3 +80,41 @@ def test_recorder_creates_file_lazily(tmp_path):
     rec = JsonlRecorder(str(path))
     rec.close()
     assert not path.exists()
+
+
+@dataclass(kw_only=True)
+class BadData(Event):
+    NAME = 'bad'
+
+    def data(self):
+        raise TypeError('not serialisable')
+
+
+def test_emit_envelope_error_isolated():
+    bus = EventBus()
+    errors, got = [], []
+    bus.on_error = errors.append
+    bus.subscribe(got.append)
+    bus.start('s')
+    bus.emit(BadData())
+    bus.emit(Dummy(x=1))
+    assert len(errors) == 1 and [e['data'] for e in got] == [{'x': 1}]
+
+
+def test_start_resets_models():
+    bus = EventBus()
+    got = []
+    bus.subscribe(got.append)
+    bus.set_model('clicker', 'old')
+    bus.start('s')
+    bus.emit(Dummy())
+    assert got[0]['models'] == {}
+
+
+def test_report_error_public_once():
+    bus = EventBus()
+    errors = []
+    bus.on_error = errors.append
+    bus.report_error('a')
+    bus.report_error('b')
+    assert errors == ['a']

@@ -35,8 +35,23 @@ from cutie.utils.download_models import download_models_if_needed
 from cotracker.predictor import CoTrackerPredictor
 
 import shutil
+import sys
+import platform
 from PySide6.QtWidgets import QMessageBox
 from PySide6.QtCore import QTimer
+
+# Audit-only event log (never changes tool behavior)
+from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import Qt
+from gui.event_log import measure
+from gui.event_log.bus import EventBus
+from gui.event_log.events import (Event, SessionStart, SessionEnd, ModelActivated, AppFocus,
+                                  MaskFirstSeen)
+from gui.event_log.models import ModelDescriptor, describe_cutie
+from gui.event_log.session import (should_activate, new_session_id, git_info, log_continuity,
+                                   count_mask_pngs)
+from gui.event_log.listeners.jsonl_recorder import JsonlRecorder
+from gui.event_log.listeners.provenance import ProvenanceTracker
 
 log = logging.getLogger()
 
@@ -46,6 +61,12 @@ class MainController():
         super().__init__()
 
         self.initialized = False
+
+        # audit-only event log: always created, inactive until _init_event_log() starts it
+        self.bus = EventBus()
+        self.provenance: Optional[ProvenanceTracker] = None
+        self._recorder: Optional[JsonlRecorder] = None
+        self._model_ids: Dict[str, str] = {}
 
         # setting up the workspace
         if cfg["workspace"] is None:
@@ -203,6 +224,129 @@ class MainController():
         self.gui.update_object_size(self.object_sizes.get(self.curr_object, ""))
         self.gui.update_object_reference(self.object_references.get(self.curr_object, False))
         self.gui.update_object_inverted(self.object_inverted.get(self.curr_object, False))
+
+        self._init_event_log()
+
+    # ------------------------------------------------------------------ event log (audit only)
+    def _log(self, fn) -> None:
+        """Run the audit emission ``fn`` (a no-arg callable) safely.
+
+        Every emission site in controller/GUI code goes through this helper: it returns at once
+        when the event log is inactive (so no measurement is ever computed), and otherwise calls
+        ``fn()`` inside ``try/except Exception``, routing any error to ``bus.report_error``
+        (stderr + one ``gui.text``). It never raises into the GUI and ``fn`` must only read
+        controller state.
+        """
+        if not self.bus.active:
+            return
+        try:
+            fn()
+        except Exception as e:
+            self.bus.report_error(f'event log emission failed: {e!r}')
+
+    def _emit(self, event: Event) -> None:
+        self.bus.emit(event)
+
+    def _init_event_log(self) -> None:
+        """Activate the event log if allowed; otherwise leave the workspace untouched."""
+        try:
+            if not self.cfg.get('event_log', True):
+                return
+            workspace = self.cfg['workspace']
+            active, activation = should_activate(workspace)
+            if not active:
+                if activation == 'existing_data':
+                    self.gui.text('Event log inactive: workspace already has data without events.jsonl.')
+                else:
+                    print(f'Event log inactive: {activation}', file=sys.stderr)
+                return
+            # everything below up to bus.start() only reads; nothing is written yet
+            events_path = path.join(workspace, 'events.jsonl')
+            provenance_path = path.join(workspace, 'provenance.json')
+            mask_dir = self.res_man.mask_dir
+            continuity = log_continuity(events_path, mask_dir)
+            if activation == 'continued':
+                with open(events_path, encoding='utf-8', errors='replace') as fh:
+                    provenance = ProvenanceTracker.from_events(fh, path=provenance_path)
+            else:
+                provenance = ProvenanceTracker(provenance_path)
+            descriptors = [describe_cutie(self.cfg, str(self.device)), self.click_ctrl.describe()]
+            start = SessionStart(
+                workspace=path.abspath(workspace), activation=activation, continuity=continuity,
+                git=git_info(path.dirname(path.dirname(path.abspath(__file__)))),
+                env=self._env_info(), n_frames=int(self.length), height=int(self.h),
+                width=int(self.w), n_objects=int(self.num_objects),
+                n_masks_existing=count_mask_pngs(mask_dir),
+                n_click_frames_existing=sum(len(f) for f in self.object_clicks.values()),
+                scale_factor=self.scale_factor)
+        except Exception as e:
+            self.bus.stop()
+            print(f'event log disabled: {e!r}', file=sys.stderr)
+            return
+
+        self.provenance = provenance
+        self._recorder = JsonlRecorder(events_path)
+        self.bus.on_error = self.gui.text
+        self.bus.subscribe(self._recorder)
+        self.bus.subscribe(self.provenance)
+        self.bus.start(new_session_id())
+        for d in descriptors:
+            self.bus.set_model(d.role, d.id)
+            self._model_ids[d.role] = d.id
+        self._emit(start)
+        for d in descriptors:
+            self._emit(ModelActivated(role=d.role, descriptor=d.to_dict(), cause='startup'))
+        self._log(lambda: self._mask_first_seen(self.curr_ti, self.curr_mask))
+        self._log(self._connect_app_signals)
+
+    def _connect_app_signals(self) -> None:
+        app = QApplication.instance()
+        if app is None:
+            return
+        app.aboutToQuit.connect(lambda: self.on_app_closing('about_to_quit'))
+        app.applicationStateChanged.connect(self._on_app_state_changed)
+
+    def _on_app_state_changed(self, state) -> None:
+        self._log(lambda: self._emit(
+            AppFocus(active=state == Qt.ApplicationState.ApplicationActive)))
+
+    def _env_info(self) -> dict:
+        env = {'python': sys.version.split()[0], 'platform': platform.platform()}
+        try:
+            env['torch'] = str(torch.__version__)
+            env['cuda_available'] = bool(torch.cuda.is_available())
+            env['cuda'] = str(torch.version.cuda) if torch.version.cuda else None
+            env['gpu'] = str(torch.cuda.get_device_name(0)) if env['cuda_available'] else None
+        except Exception as e:
+            env['torch_error'] = repr(e)
+        return env
+
+    def _refresh_model(self, descriptor: ModelDescriptor, cause: str) -> None:
+        """Emit model_activated when a role's descriptor id changed (call via _log)."""
+        if self._model_ids.get(descriptor.role) == descriptor.id:
+            return
+        self._model_ids[descriptor.role] = descriptor.id
+        self.bus.set_model(descriptor.role, descriptor.id)
+        self._emit(ModelActivated(role=descriptor.role, descriptor=descriptor.to_dict(),
+                                  cause=cause))
+
+    def _mask_first_seen(self, frame: int, mask) -> None:
+        """Emit mask_first_seen for objects in a disk-loaded mask unknown to provenance."""
+        objs = self.provenance.unknown(int(frame), sorted(measure.areas(mask)))
+        if objs:
+            self._emit(MaskFirstSeen(frame=int(frame), objs=objs))
+
+    def on_app_closing(self, reason: str) -> None:
+        """Window close / aboutToQuit (whichever first): one session_end, then persist."""
+        if not self.bus.active:
+            return
+        self._emit(SessionEnd(reason=reason))
+        self.bus.stop()
+        for fn in (self.provenance.save, self._recorder.close):
+            try:
+                fn()
+            except Exception as e:
+                self.bus.report_error(f'event log shutdown failed: {e!r}')
 
     def _build_barrier_mask(
         self,
@@ -959,6 +1103,7 @@ class MainController():
         if hasattr(self.click_ctrl, 'set_fast_mode'):
             self.click_ctrl.set_fast_mode(is_fast)
             self.gui.text(f"Fast click mode {'enabled' if is_fast else 'disabled'}.")
+            self._log(lambda: self._refresh_model(self.click_ctrl.describe(), 'fast_mode'))
         else:
             self.gui.text("Fast mode is not supported by the current segmenter.")
 
@@ -1200,6 +1345,8 @@ class MainController():
                     self.cfg['num_objects'] = self.num_objects
                     self.gui.object_dial.setMaximum(self.num_objects)
                     self.gui.text(f"Object count set to {self.num_objects}.")
+
+                self._log(lambda: self._mask_first_seen(self.curr_ti, self.curr_mask))
 
             self.curr_prob = None
 
@@ -2391,6 +2538,8 @@ class MainController():
                 self.cfg['mem_every'] = self.gui.mem_every_box.value()
 
             self.processor.update_config(self.cfg)
+            self._log(lambda: self._refresh_model(describe_cutie(self.cfg, str(self.device)),
+                                                  'memory_params'))
 
     def on_clear_memory(self):
         self.processor.clear_memory()

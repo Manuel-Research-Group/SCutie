@@ -6,12 +6,19 @@ import uuid
 
 
 def _mask_pngs(mask_dir: str) -> list:
-    """Literal listing of *.png (no glob, so [ * ? in paths are safe)."""
+    """Literal listing of *.png (no glob, so [ * ? in paths are safe).
+
+    A missing directory means "no masks"; any other OSError (e.g. permission) propagates.
+    """
     try:
         with os.scandir(mask_dir) as it:
             return [e.path for e in it if e.name.endswith('.png')]
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return []
+
+
+def count_mask_pngs(mask_dir: str) -> int:
+    return len(_mask_pngs(mask_dir))
 
 
 def _has_masks(workspace: str) -> bool:
@@ -19,10 +26,14 @@ def _has_masks(workspace: str) -> bool:
 
 
 def should_activate(workspace: str) -> tuple:
-    """Read-only decision; never creates anything."""
+    """Read-only decision; never creates anything. Unreadable masks/ -> (False, 'unreadable')."""
     if os.path.isfile(os.path.join(workspace, 'events.jsonl')):
         return True, 'continued'
-    if not _has_masks(workspace):
+    try:
+        has_masks = _has_masks(workspace)
+    except OSError:
+        return False, 'unreadable'
+    if not has_masks:
         return True, 'new'
     return False, 'existing_data'
 
@@ -32,8 +43,9 @@ def new_session_id() -> str:
 
 
 def _git(repo_dir: str, *args: str) -> bytes:
-    return subprocess.run(['git', '-C', repo_dir, *args], check=True,
-                          capture_output=True, timeout=30).stdout
+    # Runs on the GUI thread at startup: no index lock, short timeout.
+    return subprocess.run(['git', '--no-optional-locks', '-C', repo_dir, *args], check=True,
+                          capture_output=True, timeout=5).stdout
 
 
 def git_info(repo_dir: str) -> dict:

@@ -1,12 +1,14 @@
 import torch
 from .ritm.controller import InteractiveController
 from .ritm.inference import utils
+from .event_log.models import ModelDescriptor, describe_ritm
 
 
 class ClickController:
     def __init__(self, checkpoint_path: str, device: str = 'cuda', max_size: int = 800):
         model = utils.load_is_model(checkpoint_path, device, cpu_dist_maps=True)
 
+        self.checkpoint_path = checkpoint_path  # audit only (event log descriptor)
         self.max_size = max_size
         self.zoomin_params = {
             'skip_clicks': 1,
@@ -38,6 +40,11 @@ class ClickController:
             return
         self.fast_mode = fast
         self.controller.reset_predictor(self._build_predictor_params())
+
+    def describe(self) -> ModelDescriptor:
+        """Audit descriptor of the current RITM setup; reads state only."""
+        return describe_ritm(self.checkpoint_path, self.fast_mode, self.zoomin_params,
+                             self._build_predictor_params()['brs_mode'], str(self.device))
 
     def unanchor(self):
         self.anchored = False

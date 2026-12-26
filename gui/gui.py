@@ -1206,6 +1206,14 @@ class GUI(QWidget):
     def resizeEvent(self, event):
         self.controller.show_current_frame()
 
+    def closeEvent(self, event):
+        # audit-only event log: session_end (no-op when the log is inactive)
+        try:
+            self.controller.on_app_closing('window_close')
+        except Exception:
+            pass
+        super().closeEvent(event)
+
     def text(self, text):
         self.console.moveCursor(QTextCursor.MoveOperation.End)
         self.console.insertPlainText(text + '\n')

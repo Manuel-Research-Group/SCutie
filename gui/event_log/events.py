@@ -53,3 +53,12 @@ class ModelActivated(Event):
 class AppFocus(Event):
     NAME: ClassVar[str] = 'app_focus'
     active: bool
+
+
+@dataclass(kw_only=True)
+class MaskFirstSeen(Event):
+    """Objects present in a mask loaded from disk that provenance cannot explain."""
+    NAME: ClassVar[str] = 'mask_first_seen'
+    source: str = 'auto'
+    frame: int
+    objs: list

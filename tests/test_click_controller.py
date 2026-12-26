@@ -74,3 +74,20 @@ def test_set_fast_mode_same_value_does_not_call_reset_predictor_again(click_cont
 
         ctrl.set_fast_mode(True)
         assert mock_instance.reset_predictor.call_count == 1
+
+
+def test_describe_reflects_fast_mode(click_controller_module, tmp_path):
+    ClickController = click_controller_module.ClickController
+    w = tmp_path / 'ritm.pth'
+    w.write_bytes(b'abc')
+    with patch.object(click_controller_module.utils, 'load_is_model', return_value=MagicMock()), \
+         patch.object(click_controller_module, 'InteractiveController'):
+        ctrl = ClickController(str(w), device='cpu')
+        slow = ctrl.describe()
+        ctrl.set_fast_mode(True)
+        fast = ctrl.describe()
+    assert slow.role == 'clicker' and slow.weights_path == str(w) and slow.weights_bytes == 3
+    assert slow.config['fast_mode'] is False and slow.config['predictor'] == 'f-BRS-B'
+    assert fast.config['fast_mode'] is True and fast.config['predictor'] == 'NoBRS'
+    assert slow.config['zoomin_params'] == ctrl.zoomin_params
+    assert slow.id != fast.id

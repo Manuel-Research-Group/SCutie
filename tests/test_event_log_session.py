@@ -85,3 +85,48 @@ def test_glob_metacharacters_in_workspace_path(tmp_path):
     os.utime(log, (1000, 1000))
     os.utime(ws / 'masks' / '00000.png', (2000, 2000))
     assert session.log_continuity(str(log), str(ws / 'masks')) == 'gap'
+
+
+def test_should_activate_unreadable_masks(tmp_path):
+    (tmp_path / 'masks').mkdir()
+    (tmp_path / 'masks' / '00000.png').write_bytes(b'x')
+    os.chmod(tmp_path / 'masks', 0)
+    try:
+        assert session.should_activate(str(tmp_path)) == (False, 'unreadable')
+    finally:
+        os.chmod(tmp_path / 'masks', 0o755)
+
+
+def test_should_activate_masks_not_a_directory(tmp_path):
+    (tmp_path / 'masks').write_bytes(b'x')
+    assert session.should_activate(str(tmp_path)) == (True, 'new')
+
+
+def test_count_mask_pngs(tmp_path):
+    assert session.count_mask_pngs(str(tmp_path / 'missing')) == 0
+    (tmp_path / '00000.png').write_bytes(b'x')
+    (tmp_path / 'notes.txt').write_bytes(b'x')
+    assert session.count_mask_pngs(str(tmp_path)) == 1
+
+
+class _Seq:
+    """Non-list Sequence (stands in for omegaconf ListConfig)."""
+    def __init__(self, *items):
+        self._items = items
+
+    def __len__(self):
+        return len(self._items)
+
+    def __getitem__(self, i):
+        return self._items[i]
+
+
+def test_describe_cutie_plain_sequences(tmp_path):
+    import collections.abc
+    import json
+    collections.abc.Sequence.register(_Seq)
+    w = tmp_path / 'c.pth'
+    w.write_bytes(b'abc')
+    d = models.describe_cutie({'weights': str(w), 'model': {'dims': _Seq(1, 2)}}, 'cpu')
+    assert d.config['model']['dims'] == [1, 2]
+    json.dumps(d.to_dict())

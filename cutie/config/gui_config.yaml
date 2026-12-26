@@ -58,3 +58,5 @@ long_term:
 
 save_aux: False
 flip_aug: False
+# audit-only annotation event log (events.jsonl); never changes tool behavior
+event_log: True

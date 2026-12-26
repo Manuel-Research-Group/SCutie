@@ -2,7 +2,7 @@
 import hashlib
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 
 _sha_cache: dict = {}
@@ -24,7 +24,7 @@ def file_sha256(path: str) -> str:
 def _plain(v):
     if isinstance(v, Mapping):
         return {k: _plain(x) for k, x in v.items()}
-    if isinstance(v, (list, tuple)):
+    if isinstance(v, Sequence) and not isinstance(v, (str, bytes)):  # incl. omegaconf ListConfig
         return [_plain(x) for x in v]
     return v
 

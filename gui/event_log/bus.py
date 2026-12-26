@@ -26,6 +26,7 @@ class EventBus:
 
     def start(self, session_id: str) -> None:
         self._session = session_id
+        self._models = {}
         self._t0 = self._clock()
         self._seq = 0
         self._error_reported = False
@@ -41,27 +42,33 @@ class EventBus:
         self._listeners.append(fn)
 
     def emit(self, event: Event) -> None:
+        """Dispatch to every listener. Never raises: envelope and listener errors are reported."""
         if not self.active:
             return
-        self._seq += 1
-        envelope = {
-            'v': ENVELOPE_VERSION,
-            'seq': self._seq,
-            'ts': self._wall().isoformat(timespec='milliseconds'),
-            't_mono': round(self._clock() - self._t0, 3),
-            'session': self._session,
-            'event': event.NAME,
-            'source': event.source,
-            'models': dict(self._models),
-            'data': event.data(),
-        }
+        try:
+            self._seq += 1
+            envelope = {
+                'v': ENVELOPE_VERSION,
+                'seq': self._seq,
+                'ts': self._wall().isoformat(timespec='milliseconds'),
+                't_mono': round(self._clock() - self._t0, 3),
+                'session': self._session,
+                'event': event.NAME,
+                'source': event.source,
+                'models': dict(self._models),
+                'data': event.data(),
+            }
+        except Exception as e:  # a bad event must never break the GUI
+            self.report_error(f'event log envelope failed: {e!r}')
+            return
         for fn in list(self._listeners):
             try:
                 fn(envelope)
             except Exception as e:  # listeners must never break the GUI
-                self._report_error(f'event log listener failed: {e!r}')
+                self.report_error(f'event log listener failed: {e!r}')
 
-    def _report_error(self, msg: str) -> None:
+    def report_error(self, msg: str) -> None:
+        """stderr + on_error, only for the first error of the session."""
         if self._error_reported:
             return
         self._error_reported = True
